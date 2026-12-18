@@ -1,0 +1,68 @@
+From a1abc3d243347b89ce2f068bf9d924a8ed39b6e8 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 16:36:20 +0100
+Subject: [PATCH] drm/sun4i: reject fractional coordinates without a scaler
+
+A unity scale factor can still have fractional source coordinates. Reject them for planes without scaler support so buffer address calculation cannot silently truncate the requested position.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ drivers/gpu/drm/sun4i/sun8i_ui_layer.c | 15 +++++++++++----
+ drivers/gpu/drm/sun4i/sun8i_vi_layer.c | 15 +++++++++++----
+ 2 files changed, 22 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/gpu/drm/sun4i/sun8i_ui_layer.c b/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
+index 185e4ae..63dc12b 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
+@@ -191,10 +191,17 @@ static int sun8i_ui_layer_atomic_check(struct drm_plane *plane,
+ 		max_scale = SUN8I_UI_SCALER_SCALE_MAX;
+ 	}
+ 
+-	return drm_atomic_helper_check_plane_state(new_plane_state,
+-						   crtc_state,
+-						   min_scale, max_scale,
+-						   true, true);
++	ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
++						 min_scale, max_scale, true, true);
++	if (ret)
++		return ret;
++
++	if (new_plane_state->visible &&
++	    !(layer->cfg->scaler_mask & BIT(layer->channel)) &&
++	    ((new_plane_state->src.x1 | new_plane_state->src.y1) & 0xffff))
++		return -EINVAL;
++
++	return 0;
+ }
+ 
+ 
+diff --git a/drivers/gpu/drm/sun4i/sun8i_vi_layer.c b/drivers/gpu/drm/sun4i/sun8i_vi_layer.c
+index 5de5f91..909fe21 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_vi_layer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_vi_layer.c
+@@ -282,10 +282,17 @@ static int sun8i_vi_layer_atomic_check(struct drm_plane *plane,
+ 		max_scale = SUN8I_VI_SCALER_SCALE_MAX;
+ 	}
+ 
+-	return drm_atomic_helper_check_plane_state(new_plane_state,
+-						   crtc_state,
+-						   min_scale, max_scale,
+-						   true, true);
++	ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
++						 min_scale, max_scale, true, true);
++	if (ret)
++		return ret;
++
++	if (new_plane_state->visible &&
++	    !(layer->cfg->scaler_mask & BIT(layer->channel)) &&
++	    ((new_plane_state->src.x1 | new_plane_state->src.y1) & 0xffff))
++		return -EINVAL;
++
++	return 0;
+ }
+ 
+ static void sun8i_vi_layer_atomic_update(struct drm_plane *plane,
+-- 
+2.54.0 (Apple Git-157)
+

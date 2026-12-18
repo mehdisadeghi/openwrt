@@ -1,0 +1,62 @@
+From ce722cfd2f856a777f33e468955e2cbdcf4fc680 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 16:33:47 +0100
+Subject: [PATCH] drm/sun4i: incorporate DE33 v3 integration review
+
+Select the MMIO regmap implementation and check that the shared plane device has finished binding before using it.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ drivers/clk/sunxi-ng/Kconfig        | 1 +
+ drivers/gpu/drm/sun4i/sun8i_mixer.c | 6 ++----
+ 2 files changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/clk/sunxi-ng/Kconfig b/drivers/clk/sunxi-ng/Kconfig
+index 6af2d02..46ab601 100644
+--- a/drivers/clk/sunxi-ng/Kconfig
++++ b/drivers/clk/sunxi-ng/Kconfig
+@@ -117,6 +117,7 @@ config SUN8I_DE2_CCU
+ 	tristate "Support for the Allwinner SoCs DE2 CCU"
+ 	default ARCH_SUNXI
+ 	depends on MACH_SUN8I || ARM64 || RISCV || COMPILE_TEST
++	select REGMAP_MMIO
+ 
+ config SUN8I_R40_CCU
+ 	tristate "Support for the Allwinner R40 CCU"
+diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.c b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+index 1f2948b..0b0ac1a 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+@@ -25,10 +25,10 @@
+ #include <drm/drm_probe_helper.h>
+ 
+ #include "sun4i_drv.h"
+-#include "sun50i_planes.h"
+ #include "sun8i_mixer.h"
+ #include "sun8i_ui_layer.h"
+ #include "sun8i_vi_layer.h"
++#include "sun50i_planes.h"
+ #include "sunxi_engine.h"
+ 
+ struct de2_fmt_info {
+@@ -665,7 +665,6 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
+ 		struct platform_device *pdev;
+ 		struct device_link *link;
+ 		struct device_node *np;
+-		void *data;
+ 
+ 		np = of_parse_phandle(dev->of_node, "allwinner,planes", 0);
+ 		if (!np) {
+@@ -681,8 +680,7 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
+ 		}
+ 		mixer->planes_dev = &pdev->dev;
+ 
+-		data = platform_get_drvdata(pdev);
+-		if (!data) {
++		if (!device_is_bound(&pdev->dev)) {
+ 			ret = -EPROBE_DEFER;
+ 			goto err_put_device;
+ 		}
+-- 
+2.54.0 (Apple Git-157)
+
