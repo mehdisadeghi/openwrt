@@ -1,0 +1,133 @@
+From: Basalt P1 parity lane <parity@localhost>
+Subject: [PATCH] arm64: dts: allwinner: cubie-a5e: P1 feature parity vs vendor DTB
+
+Close the P1 feature-parity gaps between the mainline Cubie A5E device
+tree and the Radxa vendor 5.15 DTB:
+
+- eMMC (mmc2): enable HS200/HS400 1.8V signalling and raise the clock
+  limit to 200 MHz (vendor max-frequency = 200000000). The vqmmc rail
+  (cldo1, 1.8 V, switchable) is already wired. Vendor-only properties
+  (cqe-on, sunxi-power-save-mode, mmc-cache-ctrl, sdc_tm4_* tuning) are
+  not in the mainline sunxi-mmc driver and are skipped.
+- GPU: add the Mali Valhall OPP table from the vendor DTB (150-792 MHz,
+  900 mV) so panfrost can devfreq; the mali-supply rail is already wired.
+- PCIe: cap the link at Gen2 (max-link-speed = <2>) as in the vendor DT;
+  the DWC host core consumes it via of_pci_get_max_link_speed().
+- gmac1: add the vendor's stmmac AXI/MTL configuration phandles
+  (wr/rd OSR limit 15, burst lengths 256..4, single RX/TX queue).
+
+Signed-off-by: Basalt P1 parity lane <parity@localhost>
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+@@ -159,6 +159,51 @@
+ 		gpio = <&pio 1 6 GPIO_ACTIVE_HIGH>;
+ 		enable-active-high;
+ 	};
++
++
++	/* Vendor DTB gpu-opp-table: Mali Valhall OPPs, 900 mV across
++	 * 150-792 MHz. Consumed by panfrost via devfreq.
++	 */
++	gpu_opp_table: gpu-opp-table {
++		compatible = "operating-points-v2";
++
++				opp-150000000 {
++			opp-hz = /bits/ 64 <150000000>;
++			opp-microvolt = <920000>;
++		};
++		opp-200000000 {
++			opp-hz = /bits/ 64 <200000000>;
++			opp-microvolt = <920000>;
++		};
++		opp-300000000 {
++			opp-hz = /bits/ 64 <300000000>;
++			opp-microvolt = <920000>;
++		};
++		opp-400000000 {
++			opp-hz = /bits/ 64 <400000000>;
++			opp-microvolt = <920000>;
++		};
++		opp-600000000 {
++			opp-hz = /bits/ 64 <600000000>;
++			opp-microvolt = <920000>;
++		};
++		opp-648000000 {
++			opp-hz = /bits/ 64 <648000000>;
++			opp-microvolt = <920000>;
++		};
++		opp-696000000 {
++			opp-hz = /bits/ 64 <696000000>;
++			opp-microvolt = <920000>;
++		};
++		opp-744000000 {
++			opp-hz = /bits/ 64 <744000000>;
++			opp-microvolt = <920000>;
++		};
++		opp-792000000 {
++			opp-hz = /bits/ 64 <792000000>;
++			opp-microvolt = <920000>;
++		};
++	};
+ };
+ 
+ &cpu0 {
+@@ -201,15 +246,40 @@
+ 	phy-mode = "rgmii-id";
+ 	phy-handle = <&ext_rgmii1_phy>;
+ 	phy-supply = <&reg_cldo4>;
++	snps,axi-config = <&gmac1_axi_config>;
++	snps,mtl-rx-config = <&gmac1_mtl_rx_config>;
++	snps,mtl-tx-config = <&gmac1_mtl_tx_config>;
++	snps,fixed-burst;
++
++	status = "okay";
+ 
+ 	tx-internal-delay-ps = <300>;
+ 	rx-internal-delay-ps = <400>;
+ 
+-	status = "okay";
++	gmac1_axi_config: stmmac-axi-config {
++		snps,wr_osr_lmt = <15>;
++		snps,rd_osr_lmt = <15>;
++		snps,blen = <256 128 64 32 16 8 4>;
++	};
++
++	gmac1_mtl_rx_config: rx-queues-config {
++		snps,rx-queues-to-use = <1>;
++
++		queue0 {
++		};
++	};
++
++	gmac1_mtl_tx_config: tx_queues-config {
++		snps,tx-queues-to-use = <1>;
++
++		queue0 {
++		};
++	};
+ };
+ 
+ &gpu {
+ 	mali-supply = <&reg_dcdc2>;
++	operating-points-v2 = <&gpu_opp_table>;
+ 	status = "okay";
+ };
+ 
+@@ -296,6 +366,9 @@
+ &mmc2 {
+ 	bus-width = <8>;
+ 	cap-mmc-hw-reset;
++	max-frequency = <200000000>;
++	mmc-hs200-1_8v;
++	mmc-hs400-1_8v;
+ 	non-removable;
+ 	vmmc-supply = <&reg_cldo3>;
+ 	vqmmc-supply = <&reg_cldo1>;
+@@ -653,6 +726,7 @@
+ 	num-lanes  = <1>;
+ 	clk-freq-100M;
+ 	pcie3v3-supply = <&reg_pcie_vcc3v3>;
++	max-link-speed = <2>;
+ 	status = "okay";
+ };
+ 
