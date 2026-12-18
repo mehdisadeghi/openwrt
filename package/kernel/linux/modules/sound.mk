@@ -727,6 +727,22 @@ endef
 $(eval $(call KernelPackage,sound-dynamic-minors))
 
 
+define KernelPackage/sound-soc-sun4i-i2s
+  TITLE:=Allwinner I2S controller support
+  DEPENDS:=@TARGET_sunxi +kmod-sound-soc-core
+  KCONFIG:=CONFIG_SND_SUN4I_I2S
+  FILES:=$(LINUX_DIR)/sound/soc/sunxi/sun4i-i2s.ko
+  AUTOLOAD:=$(call AutoProbe,sun4i-i2s)
+  $(call AddDepends/sound)
+endef
+
+define KernelPackage/sound-soc-sun4i-i2s/description
+  Allwinner I2S audio controller with DMA support.
+endef
+
+$(eval $(call KernelPackage,sound-soc-sun4i-i2s))
+
+
 define KernelPackage/sound-soc-simple-card-utils
   TITLE:=ASoC simple card utilities
   HIDDEN:=1
