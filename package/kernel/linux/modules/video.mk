@@ -698,6 +698,22 @@ endef
 
 $(eval $(call KernelPackage,drm-dw-hdmi))
 
+define KernelPackage/drm-dw-hdmi-cec
+  SUBMENU:=$(VIDEO_MENU)
+  TITLE:=Synopsys DesignWare HDMI CEC support
+  DEPENDS:=+kmod-drm-dw-hdmi +kmod-cec-core
+  KCONFIG:=CONFIG_DRM_DW_HDMI_CEC CONFIG_CEC_NOTIFIER=y
+  FILES:=$(LINUX_DIR)/drivers/gpu/drm/bridge/synopsys/dw-hdmi-cec.ko
+  AUTOLOAD:=$(call AutoProbe,dw-hdmi-cec)
+endef
+
+define KernelPackage/drm-dw-hdmi-cec/description
+  Consumer Electronics Control for the Synopsys DesignWare HDMI bridge.
+endef
+
+$(eval $(call KernelPackage,drm-dw-hdmi-cec))
+
+
 define KernelPackage/drm-dw-hdmi-i2s-audio
   SUBMENU:=$(VIDEO_MENU)
   TITLE:=Synopsys DesignWare HDMI I2S audio interface
