@@ -1,0 +1,83 @@
+From: Parity Video <parity@localhost>
+Subject: [PATCH] media: platform: sunxi: sun8i-di: Add Allwinner A523 deinterlace support
+
+The A523 (sun55i) deinterlace unit uses the same IP as the H3 but
+exposes its clocks under different names (clk_di, clk_bus_di,
+clk_di_parent). Add a variant table so the driver can match the
+new "allwinner,sun55i-a523-deinterlace" compatible and fetch the
+correct clock names.
+
+--- a/drivers/media/platform/sunxi/sun8i-di/sun8i-di.c
++++ b/drivers/media/platform/sunxi/sun8i-di/sun8i-di.c
+@@ -795,8 +795,25 @@
+ 	.job_abort	= deinterlace_job_abort,
+ };
+ 
++struct deinterlace_variant {
++	const char *const *clk_names;
++};
++
++static const char *const h3_clk_names[] = { "mod", "bus", "ram" };
++static const char *const a523_clk_names[] = { "clk_di", "clk_bus_di",
++					      "clk_di_parent" };
++
++static const struct deinterlace_variant h3_variant = {
++	.clk_names = h3_clk_names,
++};
++
++static const struct deinterlace_variant a523_variant = {
++	.clk_names = a523_clk_names,
++};
++
+ static int deinterlace_probe(struct platform_device *pdev)
+ {
++	const struct deinterlace_variant *variant;
+ 	struct deinterlace_dev *dev;
+ 	struct video_device *vfd;
+ 	int irq, ret;
+@@ -805,6 +822,10 @@
+ 	if (!dev)
+ 		return -ENOMEM;
+ 
++	variant = of_device_get_match_data(&pdev->dev);
++	if (!variant)
++		return -EINVAL;
++
+ 	dev->vfd = deinterlace_video_device;
+ 	dev->dev = &pdev->dev;
+ 
+@@ -824,21 +845,21 @@
+ 	if (IS_ERR(dev->base))
+ 		return PTR_ERR(dev->base);
+ 
+-	dev->bus_clk = devm_clk_get(dev->dev, "bus");
++	dev->bus_clk = devm_clk_get(dev->dev, variant->clk_names[1]);
+ 	if (IS_ERR(dev->bus_clk)) {
+ 		dev_err(dev->dev, "Failed to get bus clock\n");
+ 
+ 		return PTR_ERR(dev->bus_clk);
+ 	}
+ 
+-	dev->mod_clk = devm_clk_get(dev->dev, "mod");
++	dev->mod_clk = devm_clk_get(dev->dev, variant->clk_names[0]);
+ 	if (IS_ERR(dev->mod_clk)) {
+ 		dev_err(dev->dev, "Failed to get mod clock\n");
+ 
+ 		return PTR_ERR(dev->mod_clk);
+ 	}
+ 
+-	dev->ram_clk = devm_clk_get(dev->dev, "ram");
++	dev->ram_clk = devm_clk_get(dev->dev, variant->clk_names[2]);
+ 	if (IS_ERR(dev->ram_clk)) {
+ 		dev_err(dev->dev, "Failed to get ram clock\n");
+ 
+@@ -985,7 +1006,8 @@
+ }
+ 
+ static const struct of_device_id deinterlace_dt_match[] = {
+-	{ .compatible = "allwinner,sun8i-h3-deinterlace" },
++	{ .compatible = "allwinner,sun8i-h3-deinterlace", .data = &h3_variant },
++	{ .compatible = "allwinner,sun55i-a523-deinterlace", .data = &a523_variant },
+ 	{ /* sentinel */ }
+ };
+ MODULE_DEVICE_TABLE(of, deinterlace_dt_match);
