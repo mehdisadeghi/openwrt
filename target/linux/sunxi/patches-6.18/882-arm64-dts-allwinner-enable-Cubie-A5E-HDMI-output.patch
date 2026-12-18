@@ -1,0 +1,61 @@
+From 51c0fd5d865af01bdeb3011c903ef499716e2b0a Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 17:11:11 +0100
+Subject: [PATCH] arm64: dts: allwinner: enable Cubie A5E HDMI output
+
+Connect the HDMI receptacle and its schematic VCC18-HDMI supply to the
+initial RGB display pipeline.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+
+diff --git a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+@@ -29,6 +29,17 @@
+ 		stdout-path = "serial0:115200n8";
+ 	};
+ 
++	hdmi_connector: connector {
++		compatible = "hdmi-connector";
++		type = "a";
++
++		port {
++			hdmi_connector_in: endpoint {
++				remote-endpoint = <&hdmi_out_connector>;
++			};
++		};
++	};
++
+ 	leds {
+ 		compatible = "gpio-leds";
+ 
+@@ -134,6 +145,10 @@
+ 	status = "okay";
+ };
+ 
++&de {
++	status = "okay";
++};
++
+ &ehci0 {
+ 	status = "okay";
+ };
+@@ -182,6 +197,17 @@
+ 
+ 	channel@2 {
+ 		reg = <2>;
++	};
++};
++
++&hdmi {
++	hvcc-supply = <&reg_cldo1>;
++	status = "okay";
++};
++
++&hdmi_out {
++	hdmi_out_connector: endpoint {
++		remote-endpoint = <&hdmi_connector_in>;
+ 	};
+ };
+ 

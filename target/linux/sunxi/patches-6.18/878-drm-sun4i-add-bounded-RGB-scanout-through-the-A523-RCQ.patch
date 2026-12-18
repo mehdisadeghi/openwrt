@@ -1,0 +1,961 @@
+From 78ab018b0f15b92c6607ad4df72a247e31853b19 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 17:11:11 +0100
+Subject: [PATCH] drm/sun4i: add bounded RGB scanout through the A523 RCQ
+
+Use independently owned coherent snapshots and retain framebuffer
+references until a later snapshot latches or reset stops scanout.
+Serialize update preparation and completion under the DRM event lock.
+Refuse IOMMU-translated command fetches and retain DMA resources when
+reset fails. Limit initial support to an unscaled RGB primary plane.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ drivers/gpu/drm/sun4i/Makefile           |   2 +-
+ drivers/gpu/drm/sun4i/sun4i_crtc.c       |  31 +-
+ drivers/gpu/drm/sun4i/sun4i_drv.c        |   1 +
+ drivers/gpu/drm/sun4i/sun50i_planes.c    |  38 ++-
+ drivers/gpu/drm/sun4i/sun50i_planes.h    |   1 +
+ drivers/gpu/drm/sun4i/sun55i_rcq.c       | 406 +++++++++++++++++++++++
+ drivers/gpu/drm/sun4i/sun55i_rcq.h       |  23 ++
+ drivers/gpu/drm/sun4i/sun55i_rcq_state.h |  92 +++++
+ drivers/gpu/drm/sun4i/sun8i_mixer.c      |  89 ++++-
+ drivers/gpu/drm/sun4i/sun8i_mixer.h      |   4 +
+ drivers/gpu/drm/sun4i/sunxi_engine.h     |  27 ++
+ 11 files changed, 704 insertions(+), 10 deletions(-)
+ create mode 100644 drivers/gpu/drm/sun4i/sun55i_rcq.c
+ create mode 100644 drivers/gpu/drm/sun4i/sun55i_rcq.h
+ create mode 100644 drivers/gpu/drm/sun4i/sun55i_rcq_state.h
+
+diff --git a/drivers/gpu/drm/sun4i/Makefile b/drivers/gpu/drm/sun4i/Makefile
+index 501e3d8..13c09b7 100644
+--- a/drivers/gpu/drm/sun4i/Makefile
++++ b/drivers/gpu/drm/sun4i/Makefile
+@@ -17,7 +17,7 @@ sun8i-drm-hdmi-y		+= sun8i_hdmi_phy_clk.o
+ sun8i-mixer-y			+= sun8i_mixer.o sun8i_ui_layer.o \
+ 				   sun8i_vi_layer.o sun8i_ui_scaler.o \
+ 				   sun8i_vi_scaler.o sun8i_csc.o \
+-				   sun50i_planes.o
++				   sun50i_planes.o sun55i_rcq.o
+ 
+ sun4i-tcon-y			+= sun4i_crtc.o
+ sun4i-tcon-y			+= sun4i_tcon_dclk.o
+diff --git a/drivers/gpu/drm/sun4i/sun4i_crtc.c b/drivers/gpu/drm/sun4i/sun4i_crtc.c
+index 3e90aeb..862628a 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_crtc.c
++++ b/drivers/gpu/drm/sun4i/sun4i_crtc.c
+@@ -70,17 +70,25 @@ static void sun4i_crtc_atomic_begin(struct drm_crtc *crtc,
+ 	struct sunxi_engine *engine = scrtc->engine;
+ 	unsigned long flags;
+ 
+-	if (crtc->state->event) {
++	if (engine->ops->atomic_begin)
++		engine->ops->atomic_begin(engine, old_state);
++
++	if (crtc->state->event)
+ 		WARN_ON(drm_crtc_vblank_get(crtc) != 0);
+ 
+-		spin_lock_irqsave(&dev->event_lock, flags);
++	spin_lock_irqsave(&dev->event_lock, flags);
++	if (engine->ops->event_begin)
++		engine->ops->event_begin(engine);
++	if (crtc->state->event) {
++		/* Complete an older event if DRM proceeded after a flip timeout. */
++		if (scrtc->event) {
++			drm_crtc_send_vblank_event(crtc, scrtc->event);
++			drm_crtc_vblank_put(crtc);
++		}
+ 		scrtc->event = crtc->state->event;
+-		spin_unlock_irqrestore(&dev->event_lock, flags);
+ 		crtc->state->event = NULL;
+ 	}
+-
+-	if (engine->ops->atomic_begin)
+-		engine->ops->atomic_begin(engine, old_state);
++	spin_unlock_irqrestore(&dev->event_lock, flags);
+ }
+ 
+ static void sun4i_crtc_atomic_flush(struct drm_crtc *crtc,
+@@ -113,6 +121,17 @@ static void sun4i_crtc_atomic_disable(struct drm_crtc *crtc,
+ 
+ 	DRM_DEBUG_DRIVER("Disabling the CRTC\n");
+ 
++	if (scrtc->engine->ops->disable)
++		scrtc->engine->ops->disable(scrtc->engine);
++
++	spin_lock_irq(&crtc->dev->event_lock);
++	if (scrtc->event) {
++		drm_crtc_send_vblank_event(crtc, scrtc->event);
++		drm_crtc_vblank_put(crtc);
++		scrtc->event = NULL;
++	}
++	spin_unlock_irq(&crtc->dev->event_lock);
++
+ 	drm_crtc_vblank_off(crtc);
+ 
+ 	sun4i_tcon_set_status(scrtc->tcon, encoder, false);
+diff --git a/drivers/gpu/drm/sun4i/sun4i_drv.c b/drivers/gpu/drm/sun4i/sun4i_drv.c
+index c11dfb2..a7d6267 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_drv.c
++++ b/drivers/gpu/drm/sun4i/sun4i_drv.c
+@@ -436,6 +436,7 @@ static const struct of_device_id sun4i_drv_of_table[] = {
+ 	{ .compatible = "allwinner,sun20i-d1-display-engine" },
+ 	{ .compatible = "allwinner,sun50i-a64-display-engine" },
+ 	{ .compatible = "allwinner,sun50i-h6-display-engine" },
++	{ .compatible = "allwinner,sun55i-a523-display-engine" },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, sun4i_drv_of_table);
+diff --git a/drivers/gpu/drm/sun4i/sun50i_planes.c b/drivers/gpu/drm/sun4i/sun50i_planes.c
+index 22b9f10..581ef4e 100644
+--- a/drivers/gpu/drm/sun4i/sun50i_planes.c
++++ b/drivers/gpu/drm/sun4i/sun50i_planes.c
+@@ -6,6 +6,7 @@
+ #include <linux/device.h>
+ #include <linux/io.h>
+ #include <linux/module.h>
++#include <linux/mfd/syscon.h>
+ #include <linux/of.h>
+ #include <linux/of_graph.h>
+ #include <linux/of_platform.h>
+@@ -15,6 +16,7 @@
+ #include "sun50i_planes.h"
+ #include "sun8i_ui_layer.h"
+ #include "sun8i_vi_layer.h"
++#include "sun55i_rcq.h"
+ 
+ static const struct sun50i_planes_quirks sun50i_h616_planes_quirks = {
+ 	.def_map = {
+@@ -38,7 +40,22 @@ static const struct sun50i_planes_quirks sun50i_h616_planes_quirks = {
+ 	},
+ };
+ 
++static const struct sun50i_planes_quirks sun55i_a523_planes_quirks = {
++	.def_map = {
++		{ .map = { 6 }, .num_ch = 1 },
++		{ .map = { 7 }, .num_ch = 1 },
++	},
++	.cfg = {
++		.de_type = SUN8I_MIXER_DE33,
++	},
++	.rcq = true,
++};
++
+ static const struct of_device_id sun50i_planes_of_table[] = {
++	{
++		.compatible = "allwinner,sun55i-a523-de35-planes",
++		.data = &sun55i_a523_planes_quirks,
++	},
+ 	{
+ 		.compatible = "allwinner,sun50i-h616-de33-planes",
+ 		.data = &sun50i_h616_planes_quirks
+@@ -195,10 +212,29 @@ static int sun50i_planes_probe(struct platform_device *pdev)
+ 	if (IS_ERR(regs))
+ 		return PTR_ERR(regs);
+ 
+-	planes->regs = devm_regmap_init_mmio(dev, regs, &sun50i_planes_regmap_config);
++	if (planes->quirks->rcq)
++		planes->regs = sun55i_rcq_regmap_init(dev, &sun50i_planes_regmap_config);
++	else
++		planes->regs = devm_regmap_init_mmio(dev, regs, &sun50i_planes_regmap_config);
+ 	if (IS_ERR(planes->regs))
+ 		return PTR_ERR(planes->regs);
+ 
++	if (planes->quirks->rcq) {
++		struct regmap *syscon;
++		unsigned int revision;
++		int ret;
++
++		syscon = syscon_regmap_lookup_by_phandle(dev->of_node,
++							 "allwinner,system-control");
++		if (IS_ERR(syscon))
++			return PTR_ERR(syscon);
++		ret = regmap_read(syscon, 0x24, &revision);
++		if (ret)
++			return ret;
++		regmap_write(planes->mapping, 0x4c, (revision & 7) < 2 ? 0x10 : 0);
++		regmap_write(planes->mapping, 0x50, 0x6000);
++	}
++
+ 	sun50i_planes_init_mapping(planes);
+ 
+ 	dev_set_drvdata(dev, planes);
+diff --git a/drivers/gpu/drm/sun4i/sun50i_planes.h b/drivers/gpu/drm/sun4i/sun50i_planes.h
+index 7be9694..d4928a4 100644
+--- a/drivers/gpu/drm/sun4i/sun50i_planes.h
++++ b/drivers/gpu/drm/sun4i/sun50i_planes.h
+@@ -26,6 +26,7 @@ struct default_map {
+ struct sun50i_planes_quirks {
+ 	struct default_map	def_map[MAX_DISP];
+ 	struct sun8i_layer_cfg	cfg;
++	bool			rcq;
+ };
+ 
+ struct sun50i_planes {
+diff --git a/drivers/gpu/drm/sun4i/sun55i_rcq.c b/drivers/gpu/drm/sun4i/sun55i_rcq.c
+new file mode 100644
+index 0000000..5d106df
+--- /dev/null
++++ b/drivers/gpu/drm/sun4i/sun55i_rcq.c
+@@ -0,0 +1,408 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/* Copyright (c) 2026 Mehdi Sadeghi <mehdi@mehdix.org> */
++
++#include <linux/dma-mapping.h>
++#include <linux/iommu.h>
++#include <linux/regmap.h>
++#include <linux/reset.h>
++#include <linux/spinlock.h>
++#include <linux/vmalloc.h>
++#include <linux/wait.h>
++
++#include <drm/drm_framebuffer.h>
++
++#include "sun8i_mixer.h"
++#include "sun50i_planes.h"
++#include "sun55i_rcq.h"
++#include "sun55i_rcq_state.h"
++
++#define SUN55I_RCQ_STATUS		0x04
++#define SUN55I_RCQ_FINISH		BIT(2)
++#define SUN55I_RCQ_CONTROL	0x10
++#define SUN55I_RCQ_HEAD_LOW	0x14
++#define SUN55I_RCQ_HEAD_HIGH	0x18
++#define SUN55I_RCQ_HEAD_SIZE	0x1c
++#define SUN55I_RCQ_ALIGN		32
++
++struct sun55i_rcq_head {
++	__le32 address;
++	__le32 length;
++	__le32 dirty;
++	__le32 offset;
++};
++
++struct sun55i_rcq_block {
++	u32 offset;
++	u32 length;
++};
++
++/* Register blocks follow the DE352 register interface, including reserved gaps. */
++static const struct sun55i_rcq_block sun55i_rcq_display_blocks[] = {
++	{ 0x1000, 0x60 },
++	{ 0x1080, 0x24 },
++	{ 0x10a0, 0x60 },
++	{ 0x5000, 0x2c },
++};
++
++static const struct sun55i_rcq_block sun55i_rcq_channel_blocks[] = {
++	{ 0x0800, 0x04 },
++	{ 0x1000, 0x1c },
++	{ 0x1020, 0x1c },
++	{ 0x1040, 0x1c },
++	{ 0x1060, 0x1c },
++	{ 0x1080, 0x0c },
++	{ 0x10e0, 0x1c },
++	{ 0x4000, 0x04 },
++	{ 0x5400, 0x04 },
++};
++
++#define SUN55I_RCQ_BLOCKS (ARRAY_SIZE(sun55i_rcq_display_blocks) + \
++			  ARRAY_SIZE(sun55i_rcq_channel_blocks))
++
++struct sun55i_rcq_buffer {
++	struct sun55i_rcq_head *head;
++	dma_addr_t dma;
++	struct drm_framebuffer *fb;
++};
++
++struct sun55i_rcq {
++	struct device *dma_dev;
++	struct sun55i_rcq_buffer buffer[SUN55I_RCQ_BUFFERS];
++	struct sun55i_rcq_state state;
++	size_t size;
++	u32 channel;
++	u32 mode_size;
++	/* Serializes buffer ownership and IRQ state transitions. */
++	spinlock_t lock;
++	wait_queue_head_t wait;
++	bool reset_asserted;
++};
++
++static int sun55i_rcq_reg_write(void *context, unsigned int reg,
++				unsigned int value)
++{
++	u32 *shadow = context;
++
++	shadow[reg / sizeof(*shadow)] = value;
++	return 0;
++}
++
++static int sun55i_rcq_reg_read(void *context, unsigned int reg,
++			       unsigned int *value)
++{
++	u32 *shadow = context;
++
++	*value = shadow[reg / sizeof(*shadow)];
++	return 0;
++}
++
++static const struct regmap_bus sun55i_rcq_regmap_bus = {
++	.reg_write = sun55i_rcq_reg_write,
++	.reg_read = sun55i_rcq_reg_read,
++	.fast_io = true,
++};
++
++static void sun55i_rcq_shadow_free(void *data)
++{
++	kvfree(data);
++}
++
++struct regmap *sun55i_rcq_regmap_init(struct device *dev,
++				      const struct regmap_config *config)
++{
++	u32 *shadow;
++	int ret;
++
++	shadow = kvzalloc(config->max_register + sizeof(*shadow), GFP_KERNEL);
++	if (!shadow)
++		return ERR_PTR(-ENOMEM);
++
++	ret = devm_add_action_or_reset(dev, sun55i_rcq_shadow_free, shadow);
++	if (ret)
++		return ERR_PTR(ret);
++
++	return devm_regmap_init(dev, &sun55i_rcq_regmap_bus, shadow, config);
++}
++
++static void sun55i_rcq_free(struct sun55i_rcq *rcq)
++{
++	unsigned int i;
++
++	for (i = 0; i < SUN55I_RCQ_BUFFERS; i++) {
++		struct sun55i_rcq_buffer *buffer = &rcq->buffer[i];
++
++		if (buffer->head)
++			dma_free_coherent(rcq->dma_dev, rcq->size,
++					  buffer->head, buffer->dma);
++		buffer->head = NULL;
++	}
++	put_device(rcq->dma_dev);
++	rcq->dma_dev = NULL;
++}
++
++int sun55i_rcq_init(struct sun8i_mixer *mixer, struct device *dev)
++{
++	struct sun50i_planes *planes = dev_get_drvdata(mixer->planes_dev);
++	struct sun55i_rcq *rcq;
++	unsigned int i;
++	int ret;
++
++	/* RCQ fetches bypass the framebuffer IOMMU. */
++	if (device_iommu_mapped(mixer->planes_dev))
++		return dev_err_probe(dev, -EINVAL, "RCQ requires untranslated DMA\n");
++
++	rcq = devm_kzalloc(dev, sizeof(*rcq), GFP_KERNEL);
++	if (!rcq)
++		return -ENOMEM;
++
++	rcq->channel = planes->quirks->def_map[mixer->engine.id].map[0];
++	rcq->dma_dev = get_device(mixer->planes_dev);
++	rcq->size = ALIGN(SUN55I_RCQ_BLOCKS * sizeof(struct sun55i_rcq_head),
++			  SUN55I_RCQ_ALIGN);
++	for (i = 0; i < ARRAY_SIZE(sun55i_rcq_display_blocks); i++)
++		rcq->size += ALIGN(sun55i_rcq_display_blocks[i].length, SUN55I_RCQ_ALIGN);
++	for (i = 0; i < ARRAY_SIZE(sun55i_rcq_channel_blocks); i++)
++		rcq->size += ALIGN(sun55i_rcq_channel_blocks[i].length, SUN55I_RCQ_ALIGN);
++
++	ret = dma_set_mask_and_coherent(rcq->dma_dev, DMA_BIT_MASK(32));
++	if (ret)
++		goto err_free;
++
++	for (i = 0; i < SUN55I_RCQ_BUFFERS; i++) {
++		struct sun55i_rcq_buffer *buffer = &rcq->buffer[i];
++
++		buffer->head = dma_alloc_coherent(rcq->dma_dev, rcq->size,
++						  &buffer->dma, GFP_KERNEL);
++		if (!buffer->head) {
++			ret = -ENOMEM;
++			goto err_free;
++		}
++	}
++
++	spin_lock_init(&rcq->lock);
++	init_waitqueue_head(&rcq->wait);
++	mixer->rcq = rcq;
++	return 0;
++
++err_free:
++	sun55i_rcq_free(rcq);
++	return ret;
++}
++
++int sun55i_rcq_stop(struct sun8i_mixer *mixer)
++{
++	struct sun55i_rcq *rcq = mixer->rcq;
++	unsigned int status, i;
++	unsigned long flags;
++	int ret;
++
++	if (!rcq->dma_dev)
++		return 0;
++
++	spin_lock_irqsave(&rcq->lock, flags);
++	rcq->state.stopping = true;
++	spin_unlock_irqrestore(&rcq->lock, flags);
++
++	if (!rcq->reset_asserted) {
++		regmap_write(mixer->top_regs, SUN55I_RCQ_CONTROL, 0);
++		regmap_write(mixer->top_regs, SUN8I_MIXER_GLOBAL_CTL, 0);
++		regmap_read_poll_timeout(mixer->top_regs, SUN55I_RCQ_STATUS,
++					 status, !(status & BIT(4)), 100, 50000);
++		/* Reset also stops scanout before dropping framebuffer references. */
++		ret = reset_control_assert(mixer->reset);
++		if (ret) {
++			dev_err(rcq->dma_dev, "Failed to stop RCQ: %d\n", ret);
++			return ret;
++		}
++		rcq->reset_asserted = true;
++	}
++
++	for (i = 0; i < SUN55I_RCQ_BUFFERS; i++) {
++		if (rcq->buffer[i].fb) {
++			drm_framebuffer_put(rcq->buffer[i].fb);
++			rcq->buffer[i].fb = NULL;
++		}
++		rcq->state.buffer[i] = SUN55I_RCQ_FREE;
++	}
++	rcq->state.updating = false;
++	return 0;
++}
++
++int sun55i_rcq_enable(struct sun8i_mixer *mixer, u32 size)
++{
++	struct sun55i_rcq *rcq = mixer->rcq;
++	unsigned long flags;
++	int ret;
++
++	if (rcq->state.stopping && !rcq->reset_asserted) {
++		ret = sun55i_rcq_stop(mixer);
++		if (ret)
++			return ret;
++	}
++	if (rcq->reset_asserted) {
++		ret = reset_control_deassert(mixer->reset);
++		if (ret)
++			return ret;
++		rcq->reset_asserted = false;
++	}
++	rcq->mode_size = size;
++	regmap_write(mixer->top_regs, SUN8I_MIXER_GLOBAL_SIZE, size);
++	regmap_write(mixer->top_regs, SUN50I_MIXER_GLOBAL_CLK, 1);
++	regmap_write(mixer->top_regs, SUN8I_MIXER_GLOBAL_CTL,
++		     SUN8I_MIXER_GLOBAL_CTL_RT_EN);
++	spin_lock_irqsave(&rcq->lock, flags);
++	rcq->state.stopping = false;
++	spin_unlock_irqrestore(&rcq->lock, flags);
++	return 0;
++}
++
++void sun55i_rcq_cleanup(struct sun8i_mixer *mixer)
++{
++	if (!mixer->rcq)
++		return;
++	/* A failed reset must not release memory still accessible by DMA. */
++	if (!sun55i_rcq_stop(mixer))
++		sun55i_rcq_free(mixer->rcq);
++}
++
++void sun55i_rcq_begin(struct sun8i_mixer *mixer)
++{
++	struct sun55i_rcq *rcq = mixer->rcq;
++	unsigned long flags;
++
++	spin_lock_irqsave(&rcq->lock, flags);
++	rcq->state.updating = true;
++	spin_unlock_irqrestore(&rcq->lock, flags);
++}
++
++static size_t sun55i_rcq_copy(struct sun55i_rcq_buffer *buffer, struct regmap *regs,
++			      const struct sun55i_rcq_block *block,
++			      unsigned int index, u32 base, u32 destination,
++			      size_t position)
++{
++	struct sun55i_rcq_head *head = &buffer->head[index];
++	__le32 *data = (void *)buffer->head + position;
++	unsigned int value, i;
++
++	for (i = 0; i < block->length; i += sizeof(value)) {
++		regmap_read(regs, base + block->offset + i, &value);
++		data[i / sizeof(*data)] = cpu_to_le32(value);
++	}
++
++	head->address = cpu_to_le32(lower_32_bits(buffer->dma + position));
++	head->length = cpu_to_le32(block->length);
++	head->dirty = cpu_to_le32(1);
++	head->offset = cpu_to_le32(destination + block->offset);
++	return position + ALIGN(block->length, SUN55I_RCQ_ALIGN);
++}
++
++static int sun55i_rcq_get_buffer(struct sun55i_rcq *rcq)
++{
++	unsigned long flags;
++	int index;
++
++	spin_lock_irqsave(&rcq->lock, flags);
++	index = sun55i_rcq_reserve(&rcq->state);
++	spin_unlock_irqrestore(&rcq->lock, flags);
++	return index;
++}
++
++static bool sun55i_rcq_buffer_available(struct sun55i_rcq *rcq)
++{
++	unsigned long flags;
++	bool available;
++
++	spin_lock_irqsave(&rcq->lock, flags);
++	available = !rcq->state.stopping &&
++		(sun55i_rcq_find(&rcq->state, SUN55I_RCQ_FREE) >= 0 ||
++		 sun55i_rcq_find(&rcq->state, SUN55I_RCQ_RETIRED) >= 0);
++	spin_unlock_irqrestore(&rcq->lock, flags);
++	return available;
++}
++
++void sun55i_rcq_commit(struct sun8i_mixer *mixer, struct drm_framebuffer *fb)
++{
++	struct sun50i_planes *planes = dev_get_drvdata(mixer->planes_dev);
++	struct sun55i_rcq *rcq = mixer->rcq;
++	struct sun55i_rcq_buffer *buffer;
++	u32 channel = rcq->channel * 0x20000;
++	u32 display = 0x280000 + mixer->engine.id * 0x20000;
++	unsigned long flags;
++	unsigned int i, index = 0;
++	size_t position;
++	int slot;
++
++	/* DRM timeouts must never allow a subsequent commit to overwrite DMA. */
++	if (!wait_event_timeout(rcq->wait,
++				sun55i_rcq_buffer_available(rcq),
++				msecs_to_jiffies(100))) {
++		dev_err(rcq->dma_dev, "RCQ update timed out, resetting mixer\n");
++		if (sun55i_rcq_stop(mixer) || sun55i_rcq_enable(mixer, rcq->mode_size))
++			return;
++	}
++	slot = sun55i_rcq_get_buffer(rcq);
++	if (slot < 0)
++		return;
++
++	buffer = &rcq->buffer[slot];
++	if (buffer->fb)
++		drm_framebuffer_put(buffer->fb);
++	buffer->fb = fb;
++	if (fb)
++		drm_framebuffer_get(fb);
++
++	position = ALIGN(SUN55I_RCQ_BLOCKS * sizeof(*buffer->head), SUN55I_RCQ_ALIGN);
++	for (i = 0; i < ARRAY_SIZE(sun55i_rcq_display_blocks); i++)
++		position = sun55i_rcq_copy(buffer, mixer->engine.regs,
++					   &sun55i_rcq_display_blocks[i], index++,
++					   0, display, position);
++	for (i = 0; i < ARRAY_SIZE(sun55i_rcq_channel_blocks); i++)
++		position = sun55i_rcq_copy(buffer, planes->regs,
++					   &sun55i_rcq_channel_blocks[i], index++,
++					   channel, 0x100000 + channel, position);
++
++	dma_wmb();
++	spin_lock_irqsave(&rcq->lock, flags);
++	sun55i_rcq_submit(&rcq->state, slot);
++	spin_unlock_irqrestore(&rcq->lock, flags);
++}
++
++bool sun55i_rcq_vblank(struct sun8i_mixer *mixer)
++{
++	struct sun55i_rcq *rcq = mixer->rcq;
++	struct sun55i_rcq_buffer *buffer;
++	unsigned int status;
++	unsigned long flags;
++	bool complete = false;
++	int index;
++
++	spin_lock_irqsave(&rcq->lock, flags);
++	if (rcq->state.stopping)
++		goto out;
++
++	if (sun55i_rcq_find(&rcq->state, SUN55I_RCQ_ACTIVE) >= 0) {
++		regmap_read(mixer->top_regs, SUN55I_RCQ_STATUS, &status);
++		if (!(status & SUN55I_RCQ_FINISH))
++			goto out;
++		regmap_write(mixer->top_regs, SUN55I_RCQ_STATUS, SUN55I_RCQ_FINISH);
++		sun55i_rcq_latch(&rcq->state);
++		wake_up(&rcq->wait);
++	}
++
++	index = sun55i_rcq_start(&rcq->state);
++	if (index >= 0) {
++		buffer = &rcq->buffer[index];
++		regmap_write(mixer->top_regs, SUN55I_RCQ_STATUS, SUN55I_RCQ_FINISH);
++		regmap_write(mixer->top_regs, SUN55I_RCQ_HEAD_LOW, lower_32_bits(buffer->dma));
++		regmap_write(mixer->top_regs, SUN55I_RCQ_HEAD_HIGH, 0);
++		regmap_write(mixer->top_regs, SUN55I_RCQ_HEAD_SIZE,
++			     SUN55I_RCQ_BLOCKS * sizeof(*buffer->head));
++		regmap_write(mixer->top_regs, SUN55I_RCQ_CONTROL, 1);
++	}
++	/* An ACTIVE update is already on scanout; never starve the vblank. */
++	complete = sun55i_rcq_ready(&rcq->state) ||
++		     sun55i_rcq_find(&rcq->state, SUN55I_RCQ_ACTIVE) >= 0;
++out:
++	spin_unlock_irqrestore(&rcq->lock, flags);
++	return complete;
++}
+diff --git a/drivers/gpu/drm/sun4i/sun55i_rcq.h b/drivers/gpu/drm/sun4i/sun55i_rcq.h
+new file mode 100644
+index 0000000..a57c7fe
+--- /dev/null
++++ b/drivers/gpu/drm/sun4i/sun55i_rcq.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef _SUN55I_RCQ_H_
++#define _SUN55I_RCQ_H_
++
++#include <linux/types.h>
++
++struct device;
++struct drm_framebuffer;
++struct regmap;
++struct regmap_config;
++struct sun8i_mixer;
++
++struct regmap *sun55i_rcq_regmap_init(struct device *dev,
++				      const struct regmap_config *config);
++int sun55i_rcq_init(struct sun8i_mixer *mixer, struct device *dev);
++int sun55i_rcq_stop(struct sun8i_mixer *mixer);
++int sun55i_rcq_enable(struct sun8i_mixer *mixer, u32 size);
++void sun55i_rcq_cleanup(struct sun8i_mixer *mixer);
++void sun55i_rcq_begin(struct sun8i_mixer *mixer);
++void sun55i_rcq_commit(struct sun8i_mixer *mixer, struct drm_framebuffer *fb);
++bool sun55i_rcq_vblank(struct sun8i_mixer *mixer);
++
++#endif
+diff --git a/drivers/gpu/drm/sun4i/sun55i_rcq_state.h b/drivers/gpu/drm/sun4i/sun55i_rcq_state.h
+new file mode 100644
+index 0000000..e415bdc
+--- /dev/null
++++ b/drivers/gpu/drm/sun4i/sun55i_rcq_state.h
+@@ -0,0 +1,92 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef _SUN55I_RCQ_STATE_H_
++#define _SUN55I_RCQ_STATE_H_
++
++enum sun55i_rcq_buffer_state {
++	SUN55I_RCQ_FREE,
++	SUN55I_RCQ_WRITING,
++	SUN55I_RCQ_STAGED,
++	SUN55I_RCQ_ACTIVE,
++	SUN55I_RCQ_CURRENT,
++	SUN55I_RCQ_RETIRED,
++};
++
++#define SUN55I_RCQ_BUFFERS 2
++
++struct sun55i_rcq_state {
++	enum sun55i_rcq_buffer_state buffer[SUN55I_RCQ_BUFFERS];
++	bool updating;
++	bool stopping;
++};
++
++/* All transitions are serialized by the RCQ lock. */
++static inline int sun55i_rcq_find(const struct sun55i_rcq_state *state,
++				  enum sun55i_rcq_buffer_state wanted)
++{
++	int i;
++
++	for (i = 0; i < SUN55I_RCQ_BUFFERS; i++)
++		if (state->buffer[i] == wanted)
++			return i;
++
++	return -1;
++}
++
++static inline int sun55i_rcq_reserve(struct sun55i_rcq_state *state)
++{
++	int index;
++
++	if (state->stopping)
++		return -1;
++	index = sun55i_rcq_find(state, SUN55I_RCQ_FREE);
++	if (index < 0)
++		index = sun55i_rcq_find(state, SUN55I_RCQ_RETIRED);
++	if (index >= 0)
++		state->buffer[index] = SUN55I_RCQ_WRITING;
++	return index;
++}
++
++static inline bool sun55i_rcq_submit(struct sun55i_rcq_state *state, int index)
++{
++	if (state->stopping || state->buffer[index] != SUN55I_RCQ_WRITING)
++		return false;
++	state->buffer[index] = SUN55I_RCQ_STAGED;
++	state->updating = false;
++	return true;
++}
++
++static inline int sun55i_rcq_start(struct sun55i_rcq_state *state)
++{
++	int index;
++
++	if (state->stopping || sun55i_rcq_find(state, SUN55I_RCQ_ACTIVE) >= 0)
++		return -1;
++	index = sun55i_rcq_find(state, SUN55I_RCQ_STAGED);
++	if (index >= 0)
++		state->buffer[index] = SUN55I_RCQ_ACTIVE;
++	return index;
++}
++
++static inline int sun55i_rcq_latch(struct sun55i_rcq_state *state)
++{
++	int active = sun55i_rcq_find(state, SUN55I_RCQ_ACTIVE);
++	int previous = sun55i_rcq_find(state, SUN55I_RCQ_CURRENT);
++
++	if (active < 0)
++		return -1;
++	if (previous >= 0)
++		state->buffer[previous] = SUN55I_RCQ_RETIRED;
++	state->buffer[active] = SUN55I_RCQ_CURRENT;
++	return previous;
++}
++
++static inline bool sun55i_rcq_ready(const struct sun55i_rcq_state *state)
++{
++	return !state->stopping && !state->updating &&
++		sun55i_rcq_find(state, SUN55I_RCQ_CURRENT) >= 0 &&
++		sun55i_rcq_find(state, SUN55I_RCQ_STAGED) < 0 &&
++		sun55i_rcq_find(state, SUN55I_RCQ_ACTIVE) < 0 &&
++		sun55i_rcq_find(state, SUN55I_RCQ_WRITING) < 0;
++}
++
++#endif
+diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.c b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+index 0b0ac1a..133e317 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+@@ -29,6 +29,7 @@
+ #include "sun8i_ui_layer.h"
+ #include "sun8i_vi_layer.h"
+ #include "sun50i_planes.h"
++#include "sun55i_rcq.h"
+ #include "sunxi_engine.h"
+ 
+ struct de2_fmt_info {
+@@ -306,6 +307,13 @@ static void sun8i_mixer_commit(struct sunxi_engine *engine,
+ 	regmap_write(engine->regs, SUN8I_MIXER_BLEND_PIPE_CTL(bld_base),
+ 		     pipe_en | SUN8I_MIXER_BLEND_PIPE_CTL_FC_EN(0));
+ 
++	if (mixer->cfg->use_rcq) {
++		plane_state = drm_atomic_get_new_plane_state(state, crtc->primary);
++		if (!plane_state)
++			plane_state = crtc->primary->state;
++		sun55i_rcq_commit(mixer, plane_state->fb);
++	}
++
+ 	if (mixer->cfg->de_type != SUN8I_MIXER_DE33)
+ 		regmap_write(engine->regs, SUN8I_MIXER_GLOBAL_DBUFF,
+ 			     SUN8I_MIXER_GLOBAL_DBUFF_ENABLE);
+@@ -427,6 +435,59 @@ static const struct sunxi_engine_ops sun8i_engine_ops = {
+ 	.mode_set	= sun8i_mixer_mode_set,
+ };
+ 
++static void sun55i_mixer_event_begin(struct sunxi_engine *engine)
++{
++	sun55i_rcq_begin(engine_to_sun8i_mixer(engine));
++}
++
++static bool sun55i_mixer_vblank_ready(struct sunxi_engine *engine)
++{
++	return sun55i_rcq_vblank(engine_to_sun8i_mixer(engine));
++}
++
++static void sun55i_mixer_set_tcon(struct sunxi_engine *engine, unsigned int tcon)
++{
++	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
++	struct sun50i_planes *planes = dev_get_drvdata(mixer->planes_dev);
++	unsigned int shift = engine->id * 4;
++
++	regmap_update_bits(planes->mapping, 0x10, 0xf << shift, tcon << shift);
++}
++
++static void sun55i_mixer_disable(struct sunxi_engine *engine)
++{
++	sun55i_rcq_stop(engine_to_sun8i_mixer(engine));
++}
++
++static void sun55i_mixer_mode_set(struct sunxi_engine *engine,
++				  const struct drm_display_mode *mode)
++{
++	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
++	u32 size = SUN8I_MIXER_SIZE(mode->hdisplay, mode->vdisplay);
++
++	if (sun55i_rcq_enable(mixer, size))
++		return;
++
++	sun8i_mixer_mode_set(engine, mode);
++	regmap_write(engine->regs, 0x5004, size);
++	regmap_write(engine->regs, 0x5020, 0x0fff0000);
++	regmap_write(engine->regs, 0x5024, 0x0fff0000);
++	regmap_write(engine->regs, 0x5028, 0x0fff0000);
++	regmap_write(mixer->top_regs, SUN50I_MIXER_GLOBAL_CLK, 1);
++	regmap_write(mixer->top_regs, SUN8I_MIXER_GLOBAL_CTL,
++		     SUN8I_MIXER_GLOBAL_CTL_RT_EN);
++}
++
++static const struct sunxi_engine_ops sun55i_engine_ops = {
++	.event_begin	= sun55i_mixer_event_begin,
++	.commit		= sun8i_mixer_commit,
++	.layers_init	= sun50i_layers_init,
++	.mode_set	= sun55i_mixer_mode_set,
++	.set_tcon	= sun55i_mixer_set_tcon,
++	.disable	= sun55i_mixer_disable,
++	.vblank_ready	= sun55i_mixer_vblank_ready,
++};
++
+ static const struct sunxi_engine_ops sun50i_engine_ops = {
+ 	.commit		= sun8i_mixer_commit,
+ 	.layers_init	= sun50i_layers_init,
+@@ -591,7 +652,10 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
+ 			return dev_err_probe(dev, -EINVAL,
+ 					     "Unsupported DE33 mixer binding, please update the device tree\n");
+ 
+-		mixer->engine.ops = &sun50i_engine_ops;
++		if (mixer->cfg->use_rcq)
++			mixer->engine.ops = &sun55i_engine_ops;
++		else
++			mixer->engine.ops = &sun50i_engine_ops;
+ 	} else {
+ 		mixer->engine.ops = &sun8i_engine_ops;
+ 	}
+@@ -600,7 +664,9 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
+ 	if (IS_ERR(regs))
+ 		return PTR_ERR(regs);
+ 
+-	if (mixer->cfg->de_type == SUN8I_MIXER_DE33)
++	if (mixer->cfg->use_rcq)
++		mixer->engine.regs = sun55i_rcq_regmap_init(dev, &sun50i_mixer33_regmap_config);
++	else if (mixer->cfg->de_type == SUN8I_MIXER_DE33)
+ 		mixer->engine.regs = devm_regmap_init_mmio(dev, regs,
+ 							   &sun50i_mixer33_regmap_config);
+ 	else
+@@ -693,6 +759,12 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
+ 		}
+ 	}
+ 
++	if (mixer->cfg->use_rcq) {
++		ret = sun55i_rcq_init(mixer, dev);
++		if (ret)
++			goto err_put_device;
++	}
++
+ 	list_add_tail(&mixer->engine.list, &drv->engine_list);
+ 
+ 	/* Reset registers and disable unused sub-engines */
+@@ -728,6 +800,7 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
+ 	return 0;
+ 
+ err_put_device:
++	sun55i_rcq_cleanup(mixer);
+ 	put_device(mixer->planes_dev);
+ err_disable_mod_clk:
+ 	clk_disable_unprepare(mixer->mod_clk);
+@@ -745,6 +818,8 @@ static void sun8i_mixer_unbind(struct device *dev, struct device *master,
+ 
+ 	list_del(&mixer->engine.list);
+ 
++	sun55i_rcq_cleanup(mixer);
++
+ 	if (mixer->cfg->de_type == SUN8I_MIXER_DE33)
+ 		put_device(mixer->planes_dev);
+ 
+@@ -933,7 +1008,17 @@ static const struct sun8i_mixer_cfg sun50i_h616_mixer0_cfg = {
+ 	.mod_rate	= 600000000,
+ };
+ 
++static const struct sun8i_mixer_cfg sun55i_a523_mixer_cfg = {
++	.de_type	= SUN8I_MIXER_DE33,
++	.mod_rate	= 600000000,
++	.use_rcq	= true,
++};
++
+ static const struct of_device_id sun8i_mixer_of_table[] = {
++	{
++		.compatible = "allwinner,sun55i-a523-de35-mixer",
++		.data = &sun55i_a523_mixer_cfg,
++	},
+ 	{
+ 		.compatible = "allwinner,sun8i-a83t-de2-mixer-0",
+ 		.data = &sun8i_a83t_mixer0_cfg,
+diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.h b/drivers/gpu/drm/sun4i/sun8i_mixer.h
+index 7abc88c..43df078 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.h
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.h
+@@ -196,12 +196,15 @@ struct sun8i_layer_cfg {
+  * @map: channel map for DE variants processing YUV separately (DE33)
+  */
+ 
++struct sun55i_rcq;
++
+ struct sun8i_mixer_cfg {
+ 	struct sun8i_layer_cfg	lay_cfg;
+ 	int			vi_num;
+ 	int			ui_num;
+ 	unsigned int		de_type;
+ 	unsigned long		mod_rate;
++	bool			use_rcq;
+ };
+ 
+ struct sun8i_mixer {
+@@ -216,6 +219,7 @@ struct sun8i_mixer {
+ 
+ 	struct regmap			*top_regs;
+ 	struct device			*planes_dev;
++	struct sun55i_rcq		*rcq;
+ };
+ 
+ enum {
+diff --git a/drivers/gpu/drm/sun4i/sunxi_engine.h b/drivers/gpu/drm/sun4i/sunxi_engine.h
+index ec0c493..7e7a534 100644
+--- a/drivers/gpu/drm/sun4i/sunxi_engine.h
++++ b/drivers/gpu/drm/sun4i/sunxi_engine.h
+@@ -113,6 +113,33 @@ struct sunxi_engine_ops {
+ 	 */
+ 	void (*vblank_quirk)(struct sunxi_engine *engine);
+ 
++	/**
++	 * @vblank_ready:
++	 *
++	 * Called from the TCON interrupt before completing a page flip. Return
++	 * false while a queued register update has not reached the display.
++	 * This function is optional and must not sleep.
++	 */
++	bool (*vblank_ready)(struct sunxi_engine *engine);
++
++	/**
++	 * @event_begin: Block flip completion while preparing a new update.
++	 *
++	 * Called under the DRM event lock before installing the new event.
++	 * This optional callback must not sleep.
++	 */
++	void (*event_begin)(struct sunxi_engine *engine);
++
++	/**
++	 * @set_tcon: Route the engine to the selected timing controller.
++	 */
++	void (*set_tcon)(struct sunxi_engine *engine, unsigned int tcon);
++
++	/**
++	 * @disable: Stop command and framebuffer DMA before disabling the CRTC.
++	 */
++	void (*disable)(struct sunxi_engine *engine);
++
+ 	/**
+ 	 * @mode_set
+ 	 *
+-- 
+2.54.0 (Apple Git-157)
+

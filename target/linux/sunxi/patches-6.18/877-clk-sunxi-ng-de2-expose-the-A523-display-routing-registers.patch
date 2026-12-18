@@ -1,0 +1,63 @@
+From 37ad3689ba28d9e07c1f6ea2df36b38ac250a50f Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 17:11:11 +0100
+Subject: [PATCH] clk: sunxi-ng: de2: expose the A523 display routing registers
+
+Reuse the DE33 clock layout while constraining the shared regmap to the
+A523 routing registers needed by the display engine.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ drivers/clk/sunxi-ng/ccu-sun8i-de2.c | 29 ++++++++++++++++++++++++++--
+ 1 file changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/clk/sunxi-ng/ccu-sun8i-de2.c b/drivers/clk/sunxi-ng/ccu-sun8i-de2.c
+index f17570e..3daa2b4 100644
+--- a/drivers/clk/sunxi-ng/ccu-sun8i-de2.c
++++ b/drivers/clk/sunxi-ng/ccu-sun8i-de2.c
+@@ -314,6 +314,26 @@ static const struct regmap_config sun8i_de2_ccu_regmap_config = {
+ 	.rd_table	= &sun8i_de2_ccu_regmap_accessible_table,
+ };
+ 
++static const struct regmap_range sun55i_de35_ranges[] = {
++	regmap_reg_range(0x10, 0x10),
++	regmap_reg_range(0x24, 0x2c),
++	regmap_reg_range(0x4c, 0x54),
++};
++
++static const struct regmap_access_table sun55i_de35_access = {
++	.yes_ranges = sun55i_de35_ranges,
++	.n_yes_ranges = ARRAY_SIZE(sun55i_de35_ranges),
++};
++
++static const struct regmap_config sun55i_de35_regmap_config = {
++	.reg_bits = 32,
++	.val_bits = 32,
++	.reg_stride = 4,
++	.max_register = 0x54,
++	.wr_table = &sun55i_de35_access,
++	.rd_table = &sun55i_de35_access,
++};
++
+ static int sunxi_de2_clk_probe(struct platform_device *pdev)
+ {
+ 	struct clk *bus_clk, *mod_clk;
+@@ -374,8 +394,13 @@ static int sunxi_de2_clk_probe(struct platform_device *pdev)
+ 				    "allwinner,sun50i-h616-de33-clk")) {
+ 		struct regmap *regmap;
+ 
+-		regmap = devm_regmap_init_mmio(&pdev->dev, reg,
+-					       &sun8i_de2_ccu_regmap_config);
++		const struct regmap_config *config = &sun8i_de2_ccu_regmap_config;
++
++		if (of_device_is_compatible(pdev->dev.of_node,
++					    "allwinner,sun55i-a523-de35-clk"))
++			config = &sun55i_de35_regmap_config;
++
++		regmap = devm_regmap_init_mmio(&pdev->dev, reg, config);
+ 		if (IS_ERR(regmap)) {
+ 			ret = PTR_ERR(regmap);
+ 			goto err_assert_reset;
+-- 
+2.54.0 (Apple Git-157)
+

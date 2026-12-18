@@ -1,0 +1,66 @@
+From 54f42adb002444e98eb950e05db0e46ef86e4aed Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 16:46:20 +0100
+Subject: [PATCH] soc: sunxi: sram: expose the A523 revision register for
+ reading
+
+Display engine and HDMI PHY initialization differ between A523 silicon revisions. Allow consumers of the system-control regmap to read the revision without mapping the register space again.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ drivers/soc/sunxi/sunxi_sram.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/soc/sunxi/sunxi_sram.c b/drivers/soc/sunxi/sunxi_sram.c
+index cedd716..1e8cba4 100644
+--- a/drivers/soc/sunxi/sunxi_sram.c
++++ b/drivers/soc/sunxi/sunxi_sram.c
+@@ -291,6 +291,7 @@ struct sunxi_sramc_variant {
+ 	int num_emac_clocks;
+ 	bool has_ldo_ctrl;
+ 	bool has_ths_offset;
++	bool has_soc_revision;
+ };
+ 
+ static const struct sunxi_sramc_variant sun4i_a10_sramc_variant = {
+@@ -317,9 +318,11 @@ static const struct sunxi_sramc_variant sun50i_h616_sramc_variant = {
+ 
+ static const struct sunxi_sramc_variant sun55i_a523_sramc_variant = {
+ 	.num_emac_clocks = 2,
++	.has_soc_revision = true,
+ };
+ 
+ #define SUNXI_SRAM_THS_OFFSET_REG	0x0
++#define SUNXI_SYS_SOC_REVISION_REG	0x24
+ #define SUNXI_SRAM_EMAC_CLOCK_REG	0x30
+ #define SUNXI_SYS_LDO_CTRL_REG		0x150
+ 
+@@ -339,6 +342,16 @@ static bool sunxi_sram_regmap_accessible_reg(struct device *dev,
+ 	return false;
+ }
+ 
++static bool sunxi_sram_regmap_readable_reg(struct device *dev, unsigned int reg)
++{
++	const struct sunxi_sramc_variant *variant = dev_get_drvdata(dev);
++
++	if (reg == SUNXI_SYS_SOC_REVISION_REG && variant->has_soc_revision)
++		return true;
++
++	return sunxi_sram_regmap_accessible_reg(dev, reg);
++}
++
+ static void sunxi_sram_lock(void *_lock)
+ {
+ 	spinlock_t *lock = _lock;
+@@ -360,7 +373,7 @@ static const struct regmap_config sunxi_sram_regmap_config = {
+ 	/* last defined register */
+ 	.max_register   = SUNXI_SYS_LDO_CTRL_REG,
+ 	/* other devices have no business accessing other registers */
+-	.readable_reg	= sunxi_sram_regmap_accessible_reg,
++	.readable_reg	= sunxi_sram_regmap_readable_reg,
+ 	.writeable_reg	= sunxi_sram_regmap_accessible_reg,
+ 	.lock		= sunxi_sram_lock,
+ 	.unlock		= sunxi_sram_unlock,
+-- 
+2.54.0 (Apple Git-157)
+

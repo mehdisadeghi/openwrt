@@ -1,0 +1,432 @@
+From 142b18ec938222c1e444b746af2cdcb57d63b780 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 17:11:11 +0100
+Subject: [PATCH] drm/sun4i: add the A523 Innosilicon HDMI PHY
+
+Program the vendor-documented PHY sequence for 25.2, 27, 74.25 and 148.5
+MHz pixel clocks. Select revision-specific analog parameters using the
+read-only system revision register and SID cell. Restrict initial
+transmitter modes to progressive RGB at up to 1920x1080; hardware
+validation remains required.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ drivers/gpu/drm/sun4i/Makefile          |   2 +-
+ drivers/gpu/drm/sun4i/sun55i_hdmi_phy.c | 248 ++++++++++++++++++++++++
+ drivers/gpu/drm/sun4i/sun8i_dw_hdmi.c   |  28 ++-
+ drivers/gpu/drm/sun4i/sun8i_dw_hdmi.h   |   6 +
+ drivers/gpu/drm/sun4i/sun8i_hdmi_phy.c  |  16 +-
+ 5 files changed, 291 insertions(+), 4 deletions(-)
+ create mode 100644 drivers/gpu/drm/sun4i/sun55i_hdmi_phy.c
+
+diff --git a/drivers/gpu/drm/sun4i/Makefile b/drivers/gpu/drm/sun4i/Makefile
+index 13c09b7..768e851 100644
+--- a/drivers/gpu/drm/sun4i/Makefile
++++ b/drivers/gpu/drm/sun4i/Makefile
+@@ -12,7 +12,7 @@ sun4i-drm-hdmi-y		+= sun4i_hdmi_tmds_clk.o
+ 
+ sun8i-drm-hdmi-y		+= sun8i_dw_hdmi.o
+ sun8i-drm-hdmi-y		+= sun8i_hdmi_phy.o
+-sun8i-drm-hdmi-y		+= sun8i_hdmi_phy_clk.o
++sun8i-drm-hdmi-y		+= sun8i_hdmi_phy_clk.o sun55i_hdmi_phy.o
+ 
+ sun8i-mixer-y			+= sun8i_mixer.o sun8i_ui_layer.o \
+ 				   sun8i_vi_layer.o sun8i_ui_scaler.o \
+diff --git a/drivers/gpu/drm/sun4i/sun55i_hdmi_phy.c b/drivers/gpu/drm/sun4i/sun55i_hdmi_phy.c
+new file mode 100644
+index 0000000..ee9e146
+--- /dev/null
++++ b/drivers/gpu/drm/sun4i/sun55i_hdmi_phy.c
+@@ -0,0 +1,249 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Copyright (c) 2026 Mehdi Sadeghi <mehdi@mehdix.org>
++ * PLL and electrical parameters derived from Allwinner's GPL PHY driver.
++ * Copyright (c) 2007-2018 Allwinnertech Co., Ltd.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/mfd/syscon.h>
++#include <linux/nvmem-consumer.h>
++#include <linux/regmap.h>
++
++#include "sun8i_dw_hdmi.h"
++
++#define INNO_RESET		0x00
++#define INNO_RESET_DIGITAL	BIT(6)
++#define INNO_RESET_ANALOG	BIT(7)
++#define INNO_DATA_SYNC		0x02
++#define INNO_PRE_PLL		0xa0
++#define INNO_PLL_POWER_DOWN	BIT(0)
++#define INNO_PRE_PLL_LOCK		0xa9
++#define INNO_POST_PLL		0xaa
++#define INNO_POST_PLL_LOCK	0xaf
++#define INNO_BIAS		0xb0
++#define INNO_BIAS_ENABLE		BIT(2)
++#define INNO_INTERNAL_RESISTOR	BIT(1)
++#define INNO_DRIVER		0xb2
++#define INNO_LDO			0xb4
++#define INNO_SERIALIZER		0xbe
++#define INNO_RXSENSE		0xcc
++#define INNO_RXSENSE_STATUS	0xcd
++
++struct sun55i_hdmi_pll {
++	unsigned int clock;
++	u8 prediv;
++	u8 fbdiv;
++	u8 tmdsdiv;
++	u8 pclkdiv;
++	u8 reclkdiv;
++	u8 postdiv;
++	u8 postfbdiv;
++	u8 postprediv;
++};
++
++static const struct sun55i_hdmi_pll sun55i_hdmi_plls[] = {
++	/* registers packed as in vendor phy_mpll[] for tmds clock (kHz) */
++	{ 25200,  1, 0x2a, 0x35, 0x60, 0x64, 3, 0x28, 0 },
++	{ 27000,  1, 0x36, 0x2a, 0x66, 0x64, 3, 0x28, 0 },
++	{ 65000,  1, 0x41, 0x25, 0x20, 0x64, 1, 0x14, 1 },
++	{ 74250,  1, 0x63, 0x1a, 0x40, 0x64, 1, 0x14, 1 },
++	{ 148500, 1, 0x63, 0x15, 0x40, 0x42, 0, 0x0a, 1 },
++};
++
++bool sun55i_hdmi_phy_clock_supported(unsigned int clock)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(sun55i_hdmi_plls); i++)
++		if (sun55i_hdmi_plls[i].clock == clock)
++			return true;
++
++	return false;
++}
++
++static int sun55i_hdmi_phy_probe(struct sun8i_hdmi_phy *phy)
++{
++	struct regmap *syscon;
++	u32 revision, mark;
++	int ret;
++
++	syscon = syscon_regmap_lookup_by_phandle(phy->dev->of_node,
++						 "allwinner,system-control");
++	if (IS_ERR(syscon))
++		return PTR_ERR(syscon);
++
++	ret = regmap_read(syscon, 0x24, &revision);
++	if (ret)
++		return ret;
++
++	ret = nvmem_cell_read_u32(phy->dev, "soc-id", &mark);
++	if (ret)
++		return ret;
++
++	phy->revision = 0;
++	if ((revision & 7) < 2)
++		return 0;
++
++	switch (mark & 0xffff) {
++	case 0x5000:
++	case 0x5100:
++	case 0x5500:
++	case 0x5700:
++	case 0x5f00:
++	case 0x5f10:
++	case 0x5f30:
++		phy->revision = 1;
++		break;
++	default:
++		phy->revision = 2;
++		break;
++	}
++
++	return 0;
++}
++
++static void sun55i_hdmi_phy_power_off(struct sun8i_hdmi_phy *phy)
++{
++	regmap_clear_bits(phy->regs, INNO_DRIVER, GENMASK(3, 0));
++	regmap_clear_bits(phy->regs, INNO_SERIALIZER, GENMASK(6, 4));
++	regmap_clear_bits(phy->regs, INNO_LDO, GENMASK(3, 0));
++	if (phy->revision)
++		regmap_clear_bits(phy->regs, 0xb9, GENMASK(2, 0));
++	regmap_set_bits(phy->regs, INNO_POST_PLL, INNO_PLL_POWER_DOWN);
++	regmap_set_bits(phy->regs, INNO_PRE_PLL, INNO_PLL_POWER_DOWN);
++	regmap_clear_bits(phy->regs, INNO_RXSENSE, GENMASK(3, 0));
++	regmap_clear_bits(phy->regs, INNO_BIAS, INNO_BIAS_ENABLE);
++}
++
++static void sun55i_hdmi_phy_reset(struct sun8i_hdmi_phy *phy, unsigned int mask)
++{
++	regmap_clear_bits(phy->regs, INNO_RESET, mask);
++	usleep_range(10000, 11000);
++	regmap_set_bits(phy->regs, INNO_RESET, mask);
++}
++
++static int sun55i_hdmi_phy_enable(struct dw_hdmi *hdmi, void *data,
++				  const struct drm_display_info *display,
++				  const struct drm_display_mode *mode)
++{
++	struct sun8i_hdmi_phy *phy = data;
++	const struct sun55i_hdmi_pll *pll = NULL;
++	unsigned int i, value;
++	int ret;
++
++	for (i = 0; i < ARRAY_SIZE(sun55i_hdmi_plls); i++)
++		if (sun55i_hdmi_plls[i].clock == mode->crtc_clock) {
++			pll = &sun55i_hdmi_plls[i];
++			break;
++		}
++	if (!pll)
++		return -EINVAL;
++
++	dw_hdmi_phy_gen2_txpwron(hdmi, 0);
++	dw_hdmi_phy_gen2_pddq(hdmi, 1);
++	dw_hdmi_phy_gen1_reset(hdmi);
++	sun55i_hdmi_phy_reset(phy, INNO_RESET_ANALOG);
++	sun55i_hdmi_phy_reset(phy, INNO_RESET_DIGITAL);
++	sun55i_hdmi_phy_power_off(phy);
++	usleep_range(1000, 2000);
++
++	regmap_update_bits(phy->regs, INNO_BIAS,
++			   INNO_BIAS_ENABLE | INNO_INTERNAL_RESISTOR, INNO_BIAS_ENABLE);
++	if (phy->revision) {
++		regmap_write(phy->regs, 0x8004, 0);
++		regmap_write(phy->regs, 0x8005, 1);
++		regmap_write(phy->regs, 0x8006, 0);
++		regmap_write(phy->regs, 0x8007, 0);
++	}
++	regmap_set_bits(phy->regs, INNO_RXSENSE, GENMASK(3, 0));
++	usleep_range(1000, 2000);
++
++	ret = regmap_read_poll_timeout(phy->regs, INNO_RXSENSE_STATUS, value,
++				       (value & 3) && (value & 12) &&
++				       (value & 48) && (value & 192), 1000, 10000);
++	if (ret)
++		goto power_off;
++
++	regmap_clear_bits(phy->regs, INNO_PRE_PLL, BIT(1));
++	regmap_update_bits(phy->regs, 0xa1, GENMASK(5, 0), pll->prediv);
++	regmap_update_bits(phy->regs, 0xa2, GENMASK(5, 0), 0x30);
++	regmap_write(phy->regs, 0xa3, pll->fbdiv);
++	regmap_update_bits(phy->regs, 0xa4, GENMASK(5, 0), pll->tmdsdiv);
++	regmap_update_bits(phy->regs, 0xa5, GENMASK(6, 0), pll->pclkdiv);
++	regmap_update_bits(phy->regs, 0xa6, GENMASK(6, 0), pll->reclkdiv);
++	regmap_write(phy->regs, 0xd1, 0);
++	regmap_write(phy->regs, 0xd2, 0);
++	regmap_write(phy->regs, 0xd3, 0);
++	regmap_update_bits(phy->regs, 0xab, GENMASK(4, 0), pll->postprediv);
++	regmap_write(phy->regs, 0xac, pll->postfbdiv);
++	regmap_update_bits(phy->regs, 0xad, BIT(4) | GENMASK(2, 0), pll->postdiv);
++	regmap_set_bits(phy->regs, INNO_POST_PLL, GENMASK(3, 2));
++	regmap_clear_bits(phy->regs, INNO_POST_PLL, INNO_PLL_POWER_DOWN);
++	regmap_clear_bits(phy->regs, INNO_PRE_PLL, INNO_PLL_POWER_DOWN);
++
++	ret = regmap_read_poll_timeout(phy->regs, INNO_PRE_PLL_LOCK, value,
++				       value & BIT(0), 1000, 10000);
++	if (ret)
++		goto power_off;
++	ret = regmap_read_poll_timeout(phy->regs, INNO_POST_PLL_LOCK, value,
++				       value & BIT(0), 1000, 10000);
++	if (ret)
++		goto power_off;
++
++	regmap_set_bits(phy->regs, INNO_LDO, GENMASK(3, 0));
++	if (phy->revision)
++		regmap_set_bits(phy->regs, 0xb9, GENMASK(2, 0));
++	regmap_set_bits(phy->regs, INNO_SERIALIZER, GENMASK(6, 4));
++	regmap_set_bits(phy->regs, INNO_DRIVER, GENMASK(3, 0));
++	regmap_write(phy->regs, 0xbf, phy->revision == 2 ? 0x11 :
++		     phy->revision == 1 ? 0x10 : 0x02);
++	regmap_write(phy->regs, 0xc0, phy->revision ? 0x12 : 0x22);
++	for (i = 0xb5; i <= 0xb8; i++)
++		regmap_update_bits(phy->regs, i, GENMASK(4, 0), 0x1c);
++	regmap_update_bits(phy->regs, 0xb3, 0xf7, 0);
++	regmap_update_bits(phy->regs, 0xbb, 0xf7, phy->revision == 1 ? 0x20 : 0);
++	regmap_update_bits(phy->regs, 0xbc, 0xf7, phy->revision == 1 ? 0x20 : 0);
++	regmap_update_bits(phy->regs, 0xbd, 0xf7, phy->revision == 1 ? 0x20 : 0);
++	sun55i_hdmi_phy_reset(phy, INNO_RESET_DIGITAL);
++	regmap_clear_bits(phy->regs, INNO_DATA_SYNC, BIT(0));
++	usleep_range(1000, 2000);
++	regmap_set_bits(phy->regs, INNO_DATA_SYNC, BIT(0));
++	dw_hdmi_phy_gen2_txpwron(hdmi, 1);
++	dw_hdmi_phy_gen2_pddq(hdmi, 0);
++
++	return 0;
++
++power_off:
++	sun55i_hdmi_phy_power_off(phy);
++	return ret;
++}
++
++static void sun55i_hdmi_phy_disable(struct dw_hdmi *hdmi, void *data)
++{
++	dw_hdmi_phy_gen2_txpwron(hdmi, 0);
++	dw_hdmi_phy_gen2_pddq(hdmi, 1);
++	sun55i_hdmi_phy_power_off(data);
++}
++
++static const struct dw_hdmi_phy_ops sun55i_hdmi_phy_ops = {
++	.init = sun55i_hdmi_phy_enable,
++	.disable = sun55i_hdmi_phy_disable,
++	.read_hpd = dw_hdmi_phy_read_hpd,
++	.update_hpd = dw_hdmi_phy_update_hpd,
++	.setup_hpd = dw_hdmi_phy_setup_hpd,
++};
++
++static const struct regmap_config sun55i_hdmi_phy_regmap_config = {
++	.reg_bits = 32,
++	.val_bits = 8,
++	.reg_stride = 1,
++	.max_register = 0x8007,
++};
++
++const struct sun8i_hdmi_phy_variant sun55i_a523_hdmi_phy = {
++	.phy_ops = &sun55i_hdmi_phy_ops,
++	.regmap_config = &sun55i_hdmi_phy_regmap_config,
++	.probe = sun55i_hdmi_phy_probe,
++};
+diff --git a/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.c b/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.c
+index 51cdfa1..8318590 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.c
++++ b/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.c
+@@ -55,6 +55,21 @@ sun8i_dw_hdmi_mode_valid_h6(struct dw_hdmi *hdmi, void *data,
+ 	return MODE_OK;
+ }
+ 
++static enum drm_mode_status
++sun55i_dw_hdmi_mode_valid(struct dw_hdmi *hdmi, void *data,
++			  const struct drm_display_info *info,
++			  const struct drm_display_mode *mode)
++{
++	if (mode->flags & DRM_MODE_FLAG_INTERLACE)
++		return MODE_NO_INTERLACE;
++	if (mode->hdisplay > 1920 || mode->vdisplay > 1080)
++		return MODE_BAD;
++	if (!sun55i_hdmi_phy_clock_supported(mode->clock))
++		return MODE_CLOCK_RANGE;
++
++	return MODE_OK;
++}
++
+ static bool sun8i_dw_hdmi_node_is_tcon_top(struct device_node *node)
+ {
+ 	return IS_ENABLED(CONFIG_DRM_SUN8I_TCON_TOP) &&
+@@ -135,7 +150,8 @@ static int sun8i_dw_hdmi_bind(struct device *dev, struct device *master,
+ 		return dev_err_probe(dev, PTR_ERR(hdmi->rst_ctrl),
+ 				     "Could not get ctrl reset control\n");
+ 
+-	hdmi->clk_tmds = devm_clk_get(dev, "tmds");
++	if (!hdmi->quirks->no_tmds_clock)
++		hdmi->clk_tmds = devm_clk_get(dev, "tmds");
+ 	if (IS_ERR(hdmi->clk_tmds))
+ 		return dev_err_probe(dev, PTR_ERR(hdmi->clk_tmds),
+ 				     "Couldn't get the tmds clock\n");
+@@ -251,7 +267,17 @@ static const struct sun8i_dw_hdmi_quirks sun50i_h6_quirks = {
+ 	.use_drm_infoframe = true,
+ };
+ 
++static const struct sun8i_dw_hdmi_quirks sun55i_a523_quirks = {
++	.mode_valid = sun55i_dw_hdmi_mode_valid,
++	.use_drm_infoframe = true,
++	.no_tmds_clock = true,
++};
++
+ static const struct of_device_id sun8i_dw_hdmi_dt_ids[] = {
++	{
++		.compatible = "allwinner,sun55i-a523-dw-hdmi",
++		.data = &sun55i_a523_quirks,
++	},
+ 	{
+ 		.compatible = "allwinner,sun8i-a83t-dw-hdmi",
+ 		.data = &sun8i_a83t_quirks,
+diff --git a/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.h b/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.h
+index ab80d52..f748807 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.h
++++ b/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.h
+@@ -150,6 +150,8 @@ struct sun8i_hdmi_phy;
+ struct sun8i_hdmi_phy_variant {
+ 	bool has_phy_clk;
+ 	bool has_second_pll;
++	const struct regmap_config *regmap_config;
++	int (*probe)(struct sun8i_hdmi_phy *phy);
+ 	const struct dw_hdmi_curr_ctrl *cur_ctr;
+ 	const struct dw_hdmi_mpll_config *mpll_cfg;
+ 	const struct dw_hdmi_phy_config *phy_cfg;
+@@ -165,6 +167,7 @@ struct sun8i_hdmi_phy {
+ 	struct clk			*clk_pll1;
+ 	struct device			*dev;
+ 	unsigned int			rcal;
++	unsigned int			revision;
+ 	struct regmap			*regs;
+ 	struct reset_control		*rst_phy;
+ 	const struct sun8i_hdmi_phy_variant *variant;
+@@ -175,6 +178,7 @@ struct sun8i_dw_hdmi_quirks {
+ 					   const struct drm_display_info *info,
+ 					   const struct drm_display_mode *mode);
+ 	unsigned int use_drm_infoframe : 1;
++	unsigned int no_tmds_clock : 1;
+ };
+ 
+ struct sun8i_dw_hdmi {
+@@ -190,6 +194,8 @@ struct sun8i_dw_hdmi {
+ };
+ 
+ extern struct platform_driver sun8i_hdmi_phy_driver;
++extern const struct sun8i_hdmi_phy_variant sun55i_a523_hdmi_phy;
++bool sun55i_hdmi_phy_clock_supported(unsigned int clock);
+ 
+ static inline struct sun8i_dw_hdmi *
+ encoder_to_sun8i_dw_hdmi(struct drm_encoder *encoder)
+diff --git a/drivers/gpu/drm/sun4i/sun8i_hdmi_phy.c b/drivers/gpu/drm/sun4i/sun8i_hdmi_phy.c
+index f65db53..3d35664 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_hdmi_phy.c
++++ b/drivers/gpu/drm/sun4i/sun8i_hdmi_phy.c
+@@ -608,7 +608,8 @@ int sun8i_hdmi_phy_init(struct sun8i_hdmi_phy *phy)
+ 		clk_prepare_enable(phy->clk_phy);
+ 	}
+ 
+-	phy->variant->phy_init(phy);
++	if (phy->variant->phy_init)
++		phy->variant->phy_init(phy);
+ 
+ 	return 0;
+ 
+@@ -694,6 +695,10 @@ static const struct sun8i_hdmi_phy_variant sun50i_h616_hdmi_phy = {
+ };
+ 
+ static const struct of_device_id sun8i_hdmi_phy_of_table[] = {
++	{
++		.compatible = "allwinner,sun55i-a523-hdmi-phy",
++		.data = &sun55i_a523_hdmi_phy,
++	},
+ 	{
+ 		.compatible = "allwinner,sun8i-a83t-hdmi-phy",
+ 		.data = &sun8i_a83t_hdmi_phy,
+@@ -761,7 +766,7 @@ static int sun8i_hdmi_phy_probe(struct platform_device *pdev)
+ 				     "Couldn't map the HDMI PHY registers\n");
+ 
+ 	phy->regs = devm_regmap_init_mmio(dev, regs,
+-					  &sun8i_hdmi_phy_regmap_config);
++		phy->variant->regmap_config ?: &sun8i_hdmi_phy_regmap_config);
+ 	if (IS_ERR(phy->regs))
+ 		return dev_err_probe(dev, PTR_ERR(phy->regs),
+ 				     "Couldn't create the HDMI PHY regmap\n");
+@@ -795,6 +800,13 @@ static int sun8i_hdmi_phy_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, PTR_ERR(phy->rst_phy),
+ 				     "Could not get phy reset control\n");
+ 
++	if (phy->variant->probe) {
++		int ret = phy->variant->probe(phy);
++
++		if (ret)
++			return dev_err_probe(dev, ret, "Could not initialize PHY variant\n");
++	}
++
+ 	platform_set_drvdata(pdev, phy);
+ 
+ 	return 0;
+-- 
+2.54.0 (Apple Git-157)
+

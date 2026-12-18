@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Fri, 18 Dec 2026 08:20:00 +0100
+Subject: [PATCH] drm/sun4i: fix A523 HDMI bring-up on TCON-TV0/DE35/PHY
+
+- TCON-TV0: do not set PAD_SEL on A523, match BSP IO_TRI/polarity and
+  start-delay programming, and only enable the TV pipe vblank interrupt.
+- TCON-TOP: route A523 DE port 1 to TCON 2 matching the vendor state.
+- DE35: use direct AHB register programming for A523 instead of RCQ,
+  keeping the DE2TCON mux programming.
+- Innosilicon PHY: treat the RXSENSE poll as advisory (vendor only
+  warns) so PLL programming proceeds, and report PLL lock timeouts.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+
+diff --git a/drivers/gpu/drm/sun4i/sun55i_hdmi_phy.c b/drivers/gpu/drm/sun4i/sun55i_hdmi_phy.c
+--- a/drivers/gpu/drm/sun4i/sun55i_hdmi_phy.c
++++ b/drivers/gpu/drm/sun4i/sun55i_hdmi_phy.c
+@@ -164,7 +164,7 @@
+ 				       (value & 3) && (value & 12) &&
+ 				       (value & 48) && (value & 192), 1000, 10000);
+ 	if (ret)
+-		goto power_off;
++		dev_warn(phy->dev, "A523 PHY: rxsense timeout, continuing\n");
+ 
+ 	regmap_clear_bits(phy->regs, INNO_PRE_PLL, BIT(1));
+ 	regmap_update_bits(phy->regs, 0xa1, GENMASK(5, 0), pll->prediv);
+@@ -185,12 +185,16 @@
+ 
+ 	ret = regmap_read_poll_timeout(phy->regs, INNO_PRE_PLL_LOCK, value,
+ 				       value & BIT(0), 1000, 10000);
+-	if (ret)
++	if (ret) {
++		dev_err(phy->dev, "A523 PHY: pre-PLL lock timeout\n");
+ 		goto power_off;
++	}
+ 	ret = regmap_read_poll_timeout(phy->regs, INNO_POST_PLL_LOCK, value,
+ 				       value & BIT(0), 1000, 10000);
+-	if (ret)
++	if (ret) {
++		dev_err(phy->dev, "A523 PHY: post-PLL lock timeout\n");
+ 		goto power_off;
++	}
+ 
+ 	regmap_set_bits(phy->regs, INNO_LDO, GENMASK(3, 0));
+ 	if (phy->revision)
+diff --git a/drivers/gpu/drm/sun4i/sun4i_tcon.c b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.c
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+@@ -231,9 +231,12 @@
+ 
+ 	DRM_DEBUG_DRIVER("%sabling VBLANK interrupt\n", enable ? "En" : "Dis");
+ 
+-	mask = SUN4I_TCON_GINT0_VBLANK_ENABLE(0) |
+-		SUN4I_TCON_GINT0_VBLANK_ENABLE(1) |
+-		SUN4I_TCON_GINT0_TCON0_TRI_FINISH_ENABLE;
++	if (tcon->quirks->init_tv_block)
++		mask = SUN4I_TCON_GINT0_VBLANK_ENABLE(1);
++	else
++		mask = SUN4I_TCON_GINT0_VBLANK_ENABLE(0) |
++			SUN4I_TCON_GINT0_VBLANK_ENABLE(1) |
++			SUN4I_TCON_GINT0_TCON0_TRI_FINISH_ENABLE;
+ 
+ 	if (enable)
+ 		val = mask;
+@@ -290,7 +293,7 @@
+ 	regmap_update_bits(tcon->regs, SUN4I_TCON_GCTL_REG,
+ 			   SUN4I_TCON_GCTL_TCON_ENABLE,
+ 			   SUN4I_TCON_GCTL_TCON_ENABLE);
+-	regmap_write(tcon->regs, SUN4I_TCON0_IO_TRI_REG, 0x0c000000);
++	regmap_write(tcon->regs, SUN4I_TCON0_IO_TRI_REG, 0x0fffffff);
+ 	regmap_write(tcon->regs, SUN4I_TCON_TV_DATA_IO_POL0_REG, 0);
+ 	regmap_write(tcon->regs, SUN4I_TCON_TV_DATA_IO_POL1_REG, 0);
+ 	regmap_write(tcon->regs, SUN4I_TCON_TV_DATA_IO_TRI0_REG, 0);
+@@ -647,7 +650,14 @@
+ 		sun4i_tcon_init_tv_block(tcon, mode);
+ 
+ 	/* Adjust clock delay */
+-	clk_delay = sun4i_tcon_get_clk_delay(mode, 1);
++	if (tcon->quirks->init_tv_block) {
++		unsigned int sd = mode->crtc_vtotal > mode->crtc_vdisplay ?
++				  mode->crtc_vtotal - mode->crtc_vdisplay : 0;
++		sd = sd > 5 ? sd - 5 : 0;
++		clk_delay = min_t(unsigned int, sd, 31);
++	} else {
++		clk_delay = sun4i_tcon_get_clk_delay(mode, 1);
++	}
+ 	regmap_update_bits(tcon->regs, SUN4I_TCON1_CTL_REG,
+ 			   SUN4I_TCON1_CTL_CLK_DELAY_MASK,
+ 			   SUN4I_TCON1_CTL_CLK_DELAY(clk_delay));
+@@ -720,7 +730,8 @@
+ 
+ 	/* Setup the polarity of multiple signals */
+ 	if (tcon->quirks->polarity_in_ch0) {
+-		val = 0;
++		val = tcon->quirks->init_tv_block ?
++		      SUN4I_TCON1_IO_POL_UNKNOWN : 0;
+ 
+ 		if (mode->flags & DRM_MODE_FLAG_PHSYNC)
+ 			val |= SUN4I_TCON0_IO_POL_HSYNC_POSITIVE;
+@@ -1615,7 +1626,6 @@
+ static const struct sun4i_tcon_quirks sun55i_a523_tv_quirks = {
+ 	.has_channel_1		= true,
+ 	.polarity_in_ch0	= true,
+-	.hdmi_pad		= true,
+ 	.init_tv_block		= true,
+ 	.ch1_clk_always_on	= true,
+ 	.set_mux		= sun8i_r40_tcon_tv_set_mux,
+diff --git a/drivers/gpu/drm/sun4i/sun8i_tcon_top.c b/drivers/gpu/drm/sun4i/sun8i_tcon_top.c
+--- a/drivers/gpu/drm/sun4i/sun8i_tcon_top.c
++++ b/drivers/gpu/drm/sun4i/sun8i_tcon_top.c
+@@ -79,8 +79,14 @@
+ 
+ 	reg = readl(tcon_top->regs + TCON_TOP_PORT_SEL_REG);
+ 	if (mixer == 0) {
+-		reg &= ~TCON_TOP_PORT_DE0_MSK;
+-		reg |= FIELD_PREP(TCON_TOP_PORT_DE0_MSK, tcon);
++		if (of_device_is_compatible(dev->of_node,
++					    "allwinner,sun55i-a523-tcon-top")) {
++			reg &= ~TCON_TOP_PORT_DE1_MSK;
++			reg |= FIELD_PREP(TCON_TOP_PORT_DE1_MSK, tcon);
++		} else {
++			reg &= ~TCON_TOP_PORT_DE0_MSK;
++			reg |= FIELD_PREP(TCON_TOP_PORT_DE0_MSK, tcon);
++		}
+ 	} else {
+ 		reg &= ~TCON_TOP_PORT_DE1_MSK;
+ 		reg |= FIELD_PREP(TCON_TOP_PORT_DE1_MSK, tcon);
+diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.c b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+@@ -492,6 +492,7 @@
+ 	.commit		= sun8i_mixer_commit,
+ 	.layers_init	= sun50i_layers_init,
+ 	.mode_set	= sun8i_mixer_mode_set,
++	.set_tcon	= sun55i_mixer_set_tcon,
+ };
+ 
+ static const struct regmap_config sun8i_mixer_regmap_config = {
+@@ -1011,7 +1012,7 @@
+ static const struct sun8i_mixer_cfg sun55i_a523_mixer_cfg = {
+ 	.de_type	= SUN8I_MIXER_DE33,
+ 	.mod_rate	= 600000000,
+-	.use_rcq	= true,
++	.use_rcq	= false,
+ };
+ 
+ static const struct of_device_id sun8i_mixer_of_table[] = {
+diff --git a/drivers/gpu/drm/sun4i/sun50i_planes.c b/drivers/gpu/drm/sun4i/sun50i_planes.c
+--- a/drivers/gpu/drm/sun4i/sun50i_planes.c
++++ b/drivers/gpu/drm/sun4i/sun50i_planes.c
+@@ -48,7 +48,7 @@
+ 	.cfg = {
+ 		.de_type = SUN8I_MIXER_DE33,
+ 	},
+-	.rcq = true,
++	.rcq = false,
+ };
+ 
+ static const struct of_device_id sun50i_planes_of_table[] = {

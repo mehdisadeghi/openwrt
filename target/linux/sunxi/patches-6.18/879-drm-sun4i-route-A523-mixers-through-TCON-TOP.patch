@@ -1,0 +1,74 @@
+From aea8a0b1fc31b36f79cdffaf484afcef1d5620c7 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 17:11:11 +0100
+Subject: [PATCH] drm/sun4i: route A523 mixers through TCON TOP
+
+Select the A523 timing controller route and defer page flip completion
+until the RCQ update has reached scanout.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ drivers/gpu/drm/sun4i/sun4i_tcon.c     | 9 +++++++++
+ drivers/gpu/drm/sun4i/sun8i_tcon_top.c | 4 ++++
+ 2 files changed, 13 insertions(+)
+
+diff --git a/drivers/gpu/drm/sun4i/sun4i_tcon.c b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+index 5766f84..fcd15d9 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.c
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+@@ -741,14 +741,19 @@ EXPORT_SYMBOL(sun4i_tcon_mode_set);
+ static void sun4i_tcon_finish_page_flip(struct drm_device *dev,
+ 					struct sun4i_crtc *scrtc)
+ {
++	struct sunxi_engine *engine = scrtc->engine;
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&dev->event_lock, flags);
++	if (engine->ops->vblank_ready && !engine->ops->vblank_ready(engine))
++		goto out;
++
+ 	if (scrtc->event) {
+ 		drm_crtc_send_vblank_event(&scrtc->crtc, scrtc->event);
+ 		drm_crtc_vblank_put(&scrtc->crtc);
+ 		scrtc->event = NULL;
+ 	}
++out:
+ 	spin_unlock_irqrestore(&dev->event_lock, flags);
+ }
+ 
+@@ -1448,6 +1453,9 @@ static int sun8i_r40_tcon_tv_set_mux(struct sun4i_tcon *tcon,
+ 			goto out_put_device;
+ 	}
+ 
++	if (tcon->crtc->engine->ops->set_tcon)
++		tcon->crtc->engine->ops->set_tcon(tcon->crtc->engine, id);
++
+ out_put_device:
+ 	put_device(&pdev->dev);
+ 
+@@ -1558,6 +1566,7 @@ static const struct sun4i_tcon_quirks sun50i_h616_tv_quirks = {
+ 
+ /* sun4i_drv uses this list to check if a device node is a TCON */
+ const struct of_device_id sun4i_tcon_of_table[] = {
++	{ .compatible = "allwinner,sun55i-a523-tcon-tv", .data = &sun50i_h616_tv_quirks },
+ 	{ .compatible = "allwinner,sun4i-a10-tcon", .data = &sun4i_a10_quirks },
+ 	{ .compatible = "allwinner,sun5i-a13-tcon", .data = &sun5i_a13_quirks },
+ 	{ .compatible = "allwinner,sun6i-a31-tcon", .data = &sun6i_a31_quirks },
+diff --git a/drivers/gpu/drm/sun4i/sun8i_tcon_top.c b/drivers/gpu/drm/sun4i/sun8i_tcon_top.c
+index c9e8466..bb0484e 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_tcon_top.c
++++ b/drivers/gpu/drm/sun4i/sun8i_tcon_top.c
+@@ -284,6 +284,10 @@ static const struct sun8i_tcon_top_quirks sun50i_h616_tcon_top_quirks = {
+ 
+ /* sun4i_drv uses this list to check if a device node is a TCON TOP */
+ const struct of_device_id sun8i_tcon_top_of_table[] = {
++	{
++		.compatible = "allwinner,sun55i-a523-tcon-top",
++		.data = &sun50i_h616_tcon_top_quirks,
++	},
+ 	{
+ 		.compatible = "allwinner,sun8i-r40-tcon-top",
+ 		.data = &sun8i_r40_tcon_top_quirks
+-- 
+2.54.0 (Apple Git-157)
+
