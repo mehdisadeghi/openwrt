@@ -1,0 +1,137 @@
+From 04e8ee565161c5dcbe727c399084b0ee8786003a Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 17:16:56 +0100
+Subject: [PATCH 8/9] pwm: sun8i: Support the A523 MCU module clock
+
+Acquire and hold the MCU controller module clock separately from the bus
+gate. Use its actual rate for source zero, without assuming a fixed
+oscillator rate or the wiring of the secondary input. Main controllers
+retain their oscillator and APB inputs. Reject inherited MCU secondary-
+source configurations.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ drivers/pwm/pwm-sun8i.c | 58 ++++++++++++++++++++++++-----------------
+ 1 file changed, 34 insertions(+), 24 deletions(-)
+
+diff --git a/drivers/pwm/pwm-sun8i.c b/drivers/pwm/pwm-sun8i.c
+index c88684c..4de2c87 100644
+--- a/drivers/pwm/pwm-sun8i.c
++++ b/drivers/pwm/pwm-sun8i.c
+@@ -57,7 +57,7 @@
+ #define SUN8I_PWM_CTL_PERIOD_BUSY		BIT(11)
+ 
+ struct sun8i_pwm_chip {
+-	struct clk *clk_hosc, *clk_apb;
++	struct clk *clk_src0, *clk_apb;
+ 	void __iomem *base;
+ };
+ 
+@@ -105,9 +105,9 @@ static unsigned long sun8i_pwm_rate(struct sun8i_pwm_chip *chip, u32 clk_cfg)
+ {
+ 	switch (FIELD_GET(SUN8I_PWM_CLK_CFG_SRC, clk_cfg)) {
+ 	case SUN8I_PWM_CLK_CFG_SRC_HOSC:
+-		return clk_get_rate(chip->clk_hosc);
++		return clk_get_rate(chip->clk_src0);
+ 	case SUN8I_PWM_CLK_CFG_SRC_BUS:
+-		return clk_get_rate(chip->clk_apb);
++		return chip->clk_apb ? clk_get_rate(chip->clk_apb) : 0;
+ 	default:
+ 		return 0;
+ 	}
+@@ -201,21 +201,22 @@ static int sun8i_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
+ 		if (div_m > SUN8I_PWM_CLK_DIV_M_MAX)
+ 			return -EINVAL;
+ 	} else {
+-		u64 hosc_rate = clk_get_rate(sun8i_chip->clk_hosc);
+-		u64 bus_rate = clk_get_rate(sun8i_chip->clk_apb);
++		u64 src0_rate = clk_get_rate(sun8i_chip->clk_src0);
++		u64 bus_rate = sun8i_chip->clk_apb ?
++			clk_get_rate(sun8i_chip->clk_apb) : 0;
+ 		u32 src;
+ 
+ 		/* Prefer the faster source, unless the requested period is too long. */
+ 		if (bus_rate && state->period <=
+ 		    div64_u64(max_cycles * NSEC_PER_SEC, bus_rate) &&
+-		    (bus_rate > hosc_rate || !hosc_rate || state->period >
+-		     div64_u64(max_cycles * NSEC_PER_SEC, hosc_rate)))
++		    (bus_rate > src0_rate || !src0_rate || state->period >
++		     div64_u64(max_cycles * NSEC_PER_SEC, src0_rate)))
+ 			src = SUN8I_PWM_CLK_CFG_SRC_BUS;
+ 		else
+ 			src = SUN8I_PWM_CLK_CFG_SRC_HOSC;
+ 		clk_cfg &= ~SUN8I_PWM_CLK_CFG_SRC;
+ 		clk_cfg |= FIELD_PREP(SUN8I_PWM_CLK_CFG_SRC, src);
+-		rate = src == SUN8I_PWM_CLK_CFG_SRC_BUS ? bus_rate : hosc_rate;
++		rate = src == SUN8I_PWM_CLK_CFG_SRC_BUS ? bus_rate : src0_rate;
+ 		div_m = 0;
+ 	}
+ 	/* Bound the multiplication and reject periods outside the hardware range. */
+@@ -266,6 +267,7 @@ static const struct pwm_ops sun8i_pwm_ops = {
+ 
+ static const struct of_device_id sun8i_pwm_dt_ids[] = {
+ 	{ .compatible = "allwinner,sun20i-d1-pwm" },
++	{ .compatible = "allwinner,sun55i-a523-mcu-pwm" },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, sun8i_pwm_dt_ids);
+@@ -276,6 +278,8 @@ static int sun8i_pwm_probe(struct platform_device *pdev)
+ 	struct sun8i_pwm_chip *sun8i_chip;
+ 	struct clk *clk_bus;
+ 	struct reset_control *rst;
++	const char *src0_name;
++	bool mcu;
+ 	u32 npwm;
+ 	int ret;
+ 
+@@ -302,25 +306,31 @@ static int sun8i_pwm_probe(struct platform_device *pdev)
+ 		return dev_err_probe(&pdev->dev, PTR_ERR(clk_bus),
+ 				     "Failed to get bus clock\n");
+ 
+-	sun8i_chip->clk_hosc = devm_clk_get_enabled(&pdev->dev, "hosc");
+-	if (IS_ERR(sun8i_chip->clk_hosc))
+-		return dev_err_probe(&pdev->dev, PTR_ERR(sun8i_chip->clk_hosc),
+-				     "Failed to get hosc clock\n");
++	mcu = of_device_is_compatible(pdev->dev.of_node,
++				      "allwinner,sun55i-a523-mcu-pwm");
++	src0_name = mcu ? "mod" : "hosc";
++	sun8i_chip->clk_src0 = devm_clk_get_enabled(&pdev->dev, src0_name);
++	if (IS_ERR(sun8i_chip->clk_src0))
++		return dev_err_probe(&pdev->dev, PTR_ERR(sun8i_chip->clk_src0),
++				     "Failed to get source 0 clock\n");
+ 
+-	ret = devm_clk_rate_exclusive_get(&pdev->dev, sun8i_chip->clk_hosc);
++	ret = devm_clk_rate_exclusive_get(&pdev->dev, sun8i_chip->clk_src0);
+ 	if (ret)
+ 		return dev_err_probe(&pdev->dev, ret,
+-				     "Failed to get hosc exclusive rate\n");
+-
+-	sun8i_chip->clk_apb = devm_clk_get_enabled(&pdev->dev, "apb");
+-	if (IS_ERR(sun8i_chip->clk_apb))
+-		return dev_err_probe(&pdev->dev, PTR_ERR(sun8i_chip->clk_apb),
+-				     "Failed to get apb clock\n");
+-
+-	ret = devm_clk_rate_exclusive_get(&pdev->dev, sun8i_chip->clk_apb);
+-	if (ret)
+-		return dev_err_probe(&pdev->dev, ret,
+-				     "Failed to get apb exclusive rate\n");
++				     "Failed to get source 0 exclusive rate\n");
++
++	/* MCU source 0 is its CCU module clock; do not assume an APB input. */
++	if (!mcu) {
++		sun8i_chip->clk_apb = devm_clk_get_enabled(&pdev->dev, "apb");
++		if (IS_ERR(sun8i_chip->clk_apb))
++			return dev_err_probe(&pdev->dev, PTR_ERR(sun8i_chip->clk_apb),
++					     "Failed to get apb clock\n");
++
++		ret = devm_clk_rate_exclusive_get(&pdev->dev, sun8i_chip->clk_apb);
++		if (ret)
++			return dev_err_probe(&pdev->dev, ret,
++					     "Failed to get apb exclusive rate\n");
++	}
+ 
+ 	rst = devm_reset_control_get_exclusive_deasserted(&pdev->dev, NULL);
+ 	if (IS_ERR(rst))
+-- 
+2.54.0 (Apple Git-157)
+

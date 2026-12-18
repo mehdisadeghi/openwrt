@@ -1,0 +1,221 @@
+From 425a5629356ffeeee13319f4d37d2a7255aec9c8 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 17:10:00 +0100
+Subject: [PATCH 6/6] arm64: dts: allwinner: a523: Add main PWM controllers and
+ header pins
+
+Describe both main PWM controllers, disabled until a consumer selects pins. Add individually selectable PB/PI header routes using mux values from the Radxa cubie-aiot-v1.4.6 BSP pin controller table. Keep console and other peripheral muxes opt-in.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ .../arm64/boot/dts/allwinner/sun55i-a523.dtsi | 192 ++++++++++++++++++
+ 1 file changed, 192 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi b/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
+index 460a6a6..0332083 100644
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
+@@ -211,2 +211,170 @@
+ 
++			/omit-if-no-ref/
++			pwm0_8_b4_pin: pwm0-8-b4-pin {
++				pins = "PB4";
++				function = "pwm0";
++				allwinner,pinmux = <5>;
++			};
++
++			/omit-if-no-ref/
++			pwm0_9_b5_pin: pwm0-9-b5-pin {
++				pins = "PB5";
++				function = "pwm0";
++				allwinner,pinmux = <5>;
++			};
++
++			/omit-if-no-ref/
++			pwm0_1_b10_pin: pwm0-1-b10-pin {
++				pins = "PB10";
++				function = "pwm0";
++				allwinner,pinmux = <4>;
++			};
++
++			/omit-if-no-ref/
++			pwm0_2_b11_pin: pwm0-2-b11-pin {
++				pins = "PB11";
++				function = "pwm0";
++				allwinner,pinmux = <5>;
++			};
++
++			/omit-if-no-ref/
++			pwm0_3_b12_pin: pwm0-3-b12-pin {
++				pins = "PB12";
++				function = "pwm0";
++				allwinner,pinmux = <5>;
++			};
++
++			/omit-if-no-ref/
++			pwm0_4_b13_pin: pwm0-4-b13-pin {
++				pins = "PB13";
++				function = "pwm0";
++				allwinner,pinmux = <5>;
++			};
++
++			/omit-if-no-ref/
++			pwm0_5_b14_pin: pwm0-5-b14-pin {
++				pins = "PB14";
++				function = "pwm0";
++				allwinner,pinmux = <5>;
++			};
++
++			/omit-if-no-ref/
++			pwm0_1_i0_pin: pwm0-1-i0-pin {
++				pins = "PI0";
++				function = "pwm0";
++				allwinner,pinmux = <4>;
++			};
++
++			/omit-if-no-ref/
++			pwm0_2_i1_pin: pwm0-2-i1-pin {
++				pins = "PI1";
++				function = "pwm0";
++				allwinner,pinmux = <4>;
++			};
++
++			/omit-if-no-ref/
++			pwm0_3_i2_pin: pwm0-3-i2-pin {
++				pins = "PI2";
++				function = "pwm0";
++				allwinner,pinmux = <4>;
++			};
++
++			/omit-if-no-ref/
++			pwm0_4_i3_pin: pwm0-4-i3-pin {
++				pins = "PI3";
++				function = "pwm0";
++				allwinner,pinmux = <4>;
++			};
++
++			/omit-if-no-ref/
++			pwm0_5_i4_pin: pwm0-5-i4-pin {
++				pins = "PI4";
++				function = "pwm0";
++				allwinner,pinmux = <4>;
++			};
++
++			/omit-if-no-ref/
++			pwm0_6_i5_pin: pwm0-6-i5-pin {
++				pins = "PI5";
++				function = "pwm0";
++				allwinner,pinmux = <4>;
++			};
++
++			/omit-if-no-ref/
++			pwm0_7_i6_pin: pwm0-7-i6-pin {
++				pins = "PI6";
++				function = "pwm0";
++				allwinner,pinmux = <4>;
++			};
++
++			/omit-if-no-ref/
++			pwm0_8_i7_pin: pwm0-8-i7-pin {
++				pins = "PI7";
++				function = "pwm0";
++				allwinner,pinmux = <4>;
++			};
++
++			/omit-if-no-ref/
++			pwm0_9_i8_pin: pwm0-9-i8-pin {
++				pins = "PI8";
++				function = "pwm0";
++				allwinner,pinmux = <4>;
++			};
++
++			/omit-if-no-ref/
++			pwm0_10_i9_pin: pwm0-10-i9-pin {
++				pins = "PI9";
++				function = "pwm0";
++				allwinner,pinmux = <4>;
++			};
++
++			/omit-if-no-ref/
++			pwm0_11_i10_pin: pwm0-11-i10-pin {
++				pins = "PI10";
++				function = "pwm0";
++				allwinner,pinmux = <4>;
++			};
++
++			/omit-if-no-ref/
++			pwm0_12_i11_pin: pwm0-12-i11-pin {
++				pins = "PI11";
++				function = "pwm0";
++				allwinner,pinmux = <4>;
++			};
++
++			/omit-if-no-ref/
++			pwm0_13_i12_pin: pwm0-13-i12-pin {
++				pins = "PI12";
++				function = "pwm0";
++				allwinner,pinmux = <4>;
++			};
++
++			/omit-if-no-ref/
++			pwm0_14_i13_pin: pwm0-14-i13-pin {
++				pins = "PI13";
++				function = "pwm0";
++				allwinner,pinmux = <4>;
++			};
++
++			/omit-if-no-ref/
++			pwm0_15_i14_pin: pwm0-15-i14-pin {
++				pins = "PI14";
++				function = "pwm0";
++				allwinner,pinmux = <4>;
++			};
++
++			/omit-if-no-ref/
++			pwm1_0_i15_pin: pwm1-0-i15-pin {
++				pins = "PI15";
++				function = "pwm1";
++				allwinner,pinmux = <4>;
++			};
++
++			/omit-if-no-ref/
++			pwm1_1_i16_pin: pwm1-1-i16-pin {
++				pins = "PI16";
++				function = "pwm1";
++				allwinner,pinmux = <4>;
++			};
++
+ 			rgmii0_pins: rgmii0-pins {
+@@ -364,2 +532,14 @@
+ 
++		pwm0: pwm@2000c00 {
++			compatible = "allwinner,sun55i-a523-pwm",
++				     "allwinner,sun20i-d1-pwm";
++			reg = <0x02000c00 0x400>;
++			clocks = <&ccu CLK_BUS_PWM0>, <&osc24M>, <&ccu CLK_APB1>;
++			clock-names = "bus", "hosc", "apb";
++			resets = <&ccu RST_BUS_PWM0>;
++			#pwm-cells = <3>;
++			npwms = <16>;
++			status = "disabled";
++		};
++
+ 		wdt: watchdog@2050000 {
+@@ -373,2 +553,14 @@
+ 
++		pwm1: pwm@2051000 {
++			compatible = "allwinner,sun55i-a523-pwm",
++				     "allwinner,sun20i-d1-pwm";
++			reg = <0x02051000 0x400>;
++			clocks = <&ccu CLK_BUS_PWM1>, <&osc24M>, <&ccu CLK_APB1>;
++			clock-names = "bus", "hosc", "apb";
++			resets = <&ccu RST_BUS_PWM1>;
++			#pwm-cells = <3>;
++			npwms = <4>;
++			status = "disabled";
++		};
++
+ 		uart0: serial@2500000 {
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,88 @@
+From 8ec83d8052e38b1c0e7786a4ca8c1bc01da47ebc Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 17:16:56 +0100
+Subject: [PATCH 7/9] dt-bindings: pwm: sun20i: Describe A523 MCU clock inputs
+
+The MCU controller has eight channels and separate bus and module
+clocks. Give it a separate compatible rather than reusing the main-
+controller oscillator and APB clock contract.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ .../bindings/pwm/allwinner,sun20i-d1-pwm.yaml | 44 +++++++++++++++----
+ 1 file changed, 36 insertions(+), 8 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/pwm/allwinner,sun20i-d1-pwm.yaml b/Documentation/devicetree/bindings/pwm/allwinner,sun20i-d1-pwm.yaml
+index d1831a3..9585144 100644
+--- a/Documentation/devicetree/bindings/pwm/allwinner,sun20i-d1-pwm.yaml
++++ b/Documentation/devicetree/bindings/pwm/allwinner,sun20i-d1-pwm.yaml
+@@ -14,6 +14,7 @@ properties:
+   compatible:
+     oneOf:
+       - const: allwinner,sun20i-d1-pwm
++      - const: allwinner,sun55i-a523-mcu-pwm
+       - items:
+           - enum:
+               - allwinner,sun50i-r329-pwm
+@@ -27,16 +28,12 @@ properties:
+     const: 3
+ 
+   clocks:
+-    items:
+-      - description: Bus clock
+-      - description: 24 MHz oscillator
+-      - description: APB clock
++    minItems: 2
++    maxItems: 3
+ 
+   clock-names:
+-    items:
+-      - const: bus
+-      - const: hosc
+-      - const: apb
++    minItems: 2
++    maxItems: 3
+ 
+   resets:
+     maxItems: 1
+@@ -47,6 +44,37 @@ properties:
+     minimum: 1
+     maximum: 16
+ 
++allOf:
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: allwinner,sun55i-a523-mcu-pwm
++    then:
++      properties:
++        clocks:
++          items:
++            - description: Bus clock
++            - description: MCU PWM module clock
++        clock-names:
++          items:
++            - const: bus
++            - const: mod
++        npwms:
++          const: 8
++    else:
++      properties:
++        clocks:
++          items:
++            - description: Bus clock
++            - description: 24 MHz oscillator
++            - description: APB clock
++        clock-names:
++          items:
++            - const: bus
++            - const: hosc
++            - const: apb
++
+ unevaluatedProperties: false
+ 
+ required:
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,32 @@
+From 38fccb0406c3964287731db7d6496b0ad94e05a2 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 17:08:53 +0100
+Subject: [PATCH 3/6] dt-bindings: pwm: sun20i: Use generic npwms property
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ .../devicetree/bindings/pwm/allwinner,sun20i-d1-pwm.yaml    | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/pwm/allwinner,sun20i-d1-pwm.yaml b/Documentation/devicetree/bindings/pwm/allwinner,sun20i-d1-pwm.yaml
+index 306e14a..3682d26 100644
+--- a/Documentation/devicetree/bindings/pwm/allwinner,sun20i-d1-pwm.yaml
++++ b/Documentation/devicetree/bindings/pwm/allwinner,sun20i-d1-pwm.yaml
+@@ -41,3 +41,3 @@ properties:
+ 
+-  allwinner,npwms:
++  npwms:
+     $ref: /schemas/types.yaml#/definitions/uint32
+@@ -56,3 +56,3 @@ required:
+   - resets
+-  - allwinner,npwms
++  - npwms
+ 
+@@ -70,3 +70,3 @@ examples:
+       #pwm-cells = <0x3>;
+-      allwinner,npwms = <8>;
++      npwms = <8>;
+     };
+-- 
+2.54.0 (Apple Git-157)
+

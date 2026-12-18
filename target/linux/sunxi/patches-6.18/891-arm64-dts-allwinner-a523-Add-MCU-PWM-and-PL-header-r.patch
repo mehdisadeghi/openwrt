@@ -1,0 +1,65 @@
+From 9cedb81075b7dcb497f3a7212834caa512e9fe38 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 17:16:56 +0100
+Subject: [PATCH 9/9] arm64: dts: allwinner: a523: Add MCU PWM and PL header
+ routes
+
+Describe the eight-channel MCU PWM controller with separate bus and
+module gates. Select the oscillator parent for the module clock. Add
+optional PL12 and PL13 routes for MCU PWM6 and PWM7, using mux3 from the
+Radxa BSP pin controller table. Leave the controller disabled until a
+consumer selects pins.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ .../arm64/boot/dts/allwinner/sun55i-a523.dtsi | 27 +++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi b/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
+index 0332083..f66e758 100644
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
+@@ -1227,6 +1227,20 @@ pcie: pcie@4800000 {
+ 			interrupt-controller;
+ 			#interrupt-cells = <3>;
+ 
++			/omit-if-no-ref/
++			mcu_pwm0_6_pl12_pin: mcu-pwm0-6-pl12-pin {
++				pins = "PL12";
++				function = "mcu_pwm0";
++				allwinner,pinmux = <3>;
++			};
++
++			/omit-if-no-ref/
++			mcu_pwm0_7_pl13_pin: mcu-pwm0-7-pl13-pin {
++				pins = "PL13";
++				function = "mcu_pwm0";
++				allwinner,pinmux = <3>;
++			};
++
+ 			r_i2c_pins: r-i2c-pins {
+ 				pins = "PL0" ,"PL1";
+ 				allwinner,pinmux = <2>;
+@@ -1311,6 +1325,19 @@ pcie: pcie@4800000 {
+ 			#reset-cells = <1>;
+ 		};
+ 
++		mcu_pwm0: pwm@7103000 {
++			compatible = "allwinner,sun55i-a523-mcu-pwm";
++			reg = <0x07103000 0x400>;
++			clocks = <&mcu_ccu CLK_BUS_MCU_PWM0>, <&mcu_ccu CLK_MCU_PWM0>;
++			clock-names = "bus", "mod";
++			assigned-clocks = <&mcu_ccu CLK_MCU_PWM0>;
++			assigned-clock-parents = <&osc24M>;
++			resets = <&mcu_ccu RST_BUS_MCU_PWM0>;
++			#pwm-cells = <3>;
++			npwms = <8>;
++			status = "disabled";
++		};
++
+ 		i2s0: i2s@7112000 {
+ 			compatible = "allwinner,sun55i-a523-i2s",
+ 				     "allwinner,sun50i-r329-i2s";
+-- 
+2.54.0 (Apple Git-157)
+

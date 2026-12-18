@@ -1,0 +1,435 @@
+From dc2e5c0f733a4dda15fbdc5b339590c68e02fca5 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 17:09:21 +0100
+Subject: [PATCH 4/6] pwm: sun8i: Validate clock sharing and bounded period
+ arithmetic
+
+Decode the N-1 period field, keep full duty representable, and reject unsupported firmware modes and busy period buffers without writes. Preserve active peers and reserved bits, and derive enable state from hardware. Bound the calculation before multiplying and use explicit clock sources.
+
+Register semantics: A523 User Manual V1.1, sections 8.14.3-8.14.6 (Part3), mirrored at DeciHD/allwinner_docs commit e690fe8b1f711b13ee149d200016521f557788dc.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ drivers/pwm/pwm-sun8i.c | 349 ++++++++++++++++++----------------------
+ 1 file changed, 153 insertions(+), 196 deletions(-)
+
+diff --git a/drivers/pwm/pwm-sun8i.c b/drivers/pwm/pwm-sun8i.c
+index 6e196f3..c88684c 100644
+--- a/drivers/pwm/pwm-sun8i.c
++++ b/drivers/pwm/pwm-sun8i.c
+@@ -18,2 +18,3 @@
+ #include <linux/io.h>
++#include <linux/math64.h>
+ #include <linux/module.h>
+@@ -24,6 +25,7 @@
+ 
++/* Pair indices 0..7 correspond to channels 0/1 through 14/15. */
+ #define SUN8I_PWM_CLK_CFG(pair)			(0x20 + ((pair) * 0x4))
+ #define SUN8I_PWM_CLK_CFG_SRC			GENMASK(8, 7)
+-#define SUN8I_PWM_CLK_SRC_HOSC			0x0
+-#define SUN8I_PWM_CLK_SRC_BUS			0x1
++#define SUN8I_PWM_CLK_CFG_SRC_HOSC			0x0
++#define SUN8I_PWM_CLK_CFG_SRC_BUS			0x1
+ #define SUN8I_PWM_CLK_CFG_DIV_M			GENMASK(3, 0)
+@@ -47,52 +49,10 @@
+ 
+-#define SUN8I_PWM_PCNTR_SIZE			BIT(16)
+-
+-/*
+- * SUN8I_PWM_MAGIC is used to quickly compute the values of the clock dividers
+- * div_m (SUN8I_PWM_CLK_CFG_DIV_M) & prescale_k (SUN8I_PWM_CTL_PRESCAL_K)
+- * without using a loop. These dividers limit the # of cycles in a period
+- * to SUN8I_PWM_PCNTR_SIZE (65536) by applying a scaling factor of
+- * 1 / (div_m * (prescale_k + 1)) to the clock source.
+- *
+- * SUN8I_PWM_MAGIC is derived by solving for div_m and prescale_k
+- * such that for a given requested period,
+- *
+- * i) div_m is minimized for any prescale_k ≤ SUN8I_PWM_CTL_PRESCAL_K_MAX,
+- * ii) prescale_k is minimized.
+- *
+- * The derivation proceeds as follows, with val = # of cycles for requested
+- * period:
+- *
+- * for a given value of div_m we want the smallest prescale_k such that
+- *
+- * (val >> div_m) // (prescale_k + 1) ≤ 65536 (= SUN8I_PWM_PCNTR_SIZE)
+- *
+- * This is equivalent to:
+- *
+- * (val >> div_m) ≤ 65536 * (prescale_k + 1) + prescale_k
+- * ⟺ (val >> div_m) ≤ 65537 * prescale_k + 65536
+- * ⟺ (val >> div_m) - 65536 ≤ 65537 * prescale_k
+- * ⟺ ((val >> div_m) - 65536) / 65537 ≤ prescale_k
+- *
+- * As prescale_k is integer, this becomes
+- *
+- * ((val >> div_m) - 65536) // 65537 ≤ prescale_k
+- *
+- * And is minimized at
+- *
+- * ((val >> div_m) - 65536) // 65537
+- *
+- * Now we pick the smallest div_m that satifies prescale_k ≤ 255
+- * (i.e SUN8I_PWM_CTL_PRESCAL_K_MAX),
+- *
+- * ((val >> div_m) - 65536) // 65537 ≤ 255
+- * ⟺ (val >> div_m) - 65536 ≤ 255 * 65537 + 65536
+- * ⟺ val >> div_m ≤ 255 * 65537 + 2 * 65536
+- * ⟺ val >> div_m < (255 * 65537 + 2 * 65536 + 1)
+- * ⟺ div_m = fls((val) / (255 * 65537 + 2 * 65536 + 1))
+- *
+- * Suggested by Uwe Kleine-König
+- */
+-#define SUN8I_PWM_MAGIC				(255 * 65537 + 2 * 65536 + 1)
+-#define SUN8I_PWM_DIV_CONST			65537
++#define SUN8I_PWM_CYCLES_MAX			65536U
++#define SUN8I_PWM_DEAD_ZONE(pair)		(0x60 + (pair) * 4)
++#define SUN8I_PWM_DEAD_ZONE_EN			BIT(0)
++#define SUN8I_PWM_GROUP(group)			(0x90 + (group) * 4)
++#define SUN8I_PWM_GROUP_EN			BIT(16)
++#define SUN8I_PWM_CAPTURE_ENABLE			0xc0
++#define SUN8I_PWM_CTL_MODE			BIT(9)
++#define SUN8I_PWM_CTL_PERIOD_BUSY		BIT(11)
+ 
+@@ -109,3 +69,3 @@ static inline struct sun8i_pwm_chip *to_sun8i_pwm_chip(struct pwm_chip *chip)
+ static inline u32 sun8i_pwm_readl(struct sun8i_pwm_chip *chip,
+-				   unsigned long offset)
++				  unsigned long offset)
+ {
+@@ -115,3 +75,3 @@ static inline u32 sun8i_pwm_readl(struct sun8i_pwm_chip *chip,
+ static inline void sun8i_pwm_writel(struct sun8i_pwm_chip *chip,
+-				     u32 val, unsigned long offset)
++				    u32 val, unsigned long offset)
+ {
+@@ -120,11 +80,51 @@ static inline void sun8i_pwm_writel(struct sun8i_pwm_chip *chip,
+ 
++static int sun8i_pwm_check_mode(struct sun8i_pwm_chip *chip, unsigned int chan)
++{
++	u32 val;
++	unsigned int group;
++
++	val = sun8i_pwm_readl(chip, SUN8I_PWM_DEAD_ZONE(chan / 2));
++	if (val & SUN8I_PWM_DEAD_ZONE_EN)
++		return -EOPNOTSUPP;
++	val = sun8i_pwm_readl(chip, SUN8I_PWM_CAPTURE_ENABLE);
++	if (val & BIT(chan))
++		return -EOPNOTSUPP;
++	val = sun8i_pwm_readl(chip, SUN8I_PWM_CTL(chan));
++	if (val & SUN8I_PWM_CTL_MODE)
++		return -EOPNOTSUPP;
++	for (group = 0; group < 4; group++) {
++		val = sun8i_pwm_readl(chip, SUN8I_PWM_GROUP(group));
++		if ((val & SUN8I_PWM_GROUP_EN) && (val & BIT(chan)))
++			return -EOPNOTSUPP;
++	}
++
++	return 0;
++}
++
++static unsigned long sun8i_pwm_rate(struct sun8i_pwm_chip *chip, u32 clk_cfg)
++{
++	switch (FIELD_GET(SUN8I_PWM_CLK_CFG_SRC, clk_cfg)) {
++	case SUN8I_PWM_CLK_CFG_SRC_HOSC:
++		return clk_get_rate(chip->clk_hosc);
++	case SUN8I_PWM_CLK_CFG_SRC_BUS:
++		return clk_get_rate(chip->clk_apb);
++	default:
++		return 0;
++	}
++}
++
+ static int sun8i_pwm_get_state(struct pwm_chip *chip,
+-				struct pwm_device *pwm,
+-				struct pwm_state *state)
++			       struct pwm_device *pwm, struct pwm_state *state)
+ {
+ 	struct sun8i_pwm_chip *sun8i_chip = to_sun8i_pwm_chip(chip);
+-	u16 ent_cycle, act_cycle, prescale_k;
++	u32 ent_cycle, act_cycle, prescale_k, div_m, val, gate;
+ 	u64 clk_rate, tmp;
+-	u8 div_m;
+-	u32 val;
++	int ret;
++
++	ret = sun8i_pwm_check_mode(sun8i_chip, pwm->hwpwm);
++	if (ret)
++		return ret;
++	gate = sun8i_pwm_readl(sun8i_chip, SUN8I_PWM_CLK_GATE);
++	if (gate & SUN8I_PWM_CLK_GATE_BYPASS(pwm->hwpwm))
++		return -EOPNOTSUPP;
+ 
+@@ -132,43 +132,22 @@ static int sun8i_pwm_get_state(struct pwm_chip *chip,
+ 	div_m = FIELD_GET(SUN8I_PWM_CLK_CFG_DIV_M, val);
+-	if (div_m > SUN8I_PWM_CLK_DIV_M_MAX)
+-		div_m = SUN8I_PWM_CLK_DIV_M_MAX;
+-
+-	/*
+-	 * If CLK_CFG_SRC is 0, use the hosc clock;
+-	 * otherwise (any nonzero value) use the APB clock.
+-	 */
+-	if (FIELD_GET(SUN8I_PWM_CLK_CFG_SRC, val) == 0)
+-		clk_rate = clk_get_rate(sun8i_chip->clk_hosc);
+-	else
+-		clk_rate = clk_get_rate(sun8i_chip->clk_apb);
++	clk_rate = sun8i_pwm_rate(sun8i_chip, val);
++	if (!clk_rate || div_m > SUN8I_PWM_CLK_DIV_M_MAX)
++		return -EINVAL;
+ 
+ 	val = sun8i_pwm_readl(sun8i_chip, SUN8I_PWM_CTL(pwm->hwpwm));
+-	state->polarity = (SUN8I_PWM_CTL_ACT_STA & val) ?
+-			   PWM_POLARITY_NORMAL : PWM_POLARITY_INVERSED;
+-
++	state->polarity = val & SUN8I_PWM_CTL_ACT_STA ?
++		PWM_POLARITY_NORMAL : PWM_POLARITY_INVERSED;
+ 	prescale_k = FIELD_GET(SUN8I_PWM_CTL_PRESCAL_K, val) + 1;
+-
+ 	val = sun8i_pwm_readl(sun8i_chip, SUN8I_PWM_ENABLE);
+-	state->enabled = (SUN8I_PWM_ENABLE_EN(pwm->hwpwm) & val) ? true : false;
++	state->enabled = (val & SUN8I_PWM_ENABLE_EN(pwm->hwpwm)) &&
++		(gate & SUN8I_PWM_CLK_GATE_GATING(pwm->hwpwm));
+ 
+ 	val = sun8i_pwm_readl(sun8i_chip, SUN8I_PWM_PERIOD(pwm->hwpwm));
+-	act_cycle = FIELD_GET(SUN8I_PWM_PERIOD_ACT_CYCLE, val);
+-
+-	ent_cycle = FIELD_GET(SUN8I_PWM_PERIOD_ENTIRE_CYCLE, val);
+-
+-	/*
+-	 * The duration of the active phase should not be longer
+-	 * than the duration of the period
+-	 */
+-	if (act_cycle > ent_cycle)
+-		act_cycle = ent_cycle;
+-
+-	/*
+-	 * We have act_cycle <= ent_cycle <= 0xffff, prescale_k <= 0x100,
+-	 * div_m <= 8. So the multiplication fits into an u64 without
+-	 * overflow.
+-	 */
+-	tmp = ((u64)(act_cycle) * prescale_k << div_m) * NSEC_PER_SEC;
++	ent_cycle = FIELD_GET(SUN8I_PWM_PERIOD_ENTIRE_CYCLE, val) + 1;
++	act_cycle = min(FIELD_GET(SUN8I_PWM_PERIOD_ACT_CYCLE, val), ent_cycle);
++
++	/* 65536 cycles * 256 prescaler * 256 divider * 1e9 fits in u64. */
++	tmp = ((u64)act_cycle * prescale_k << div_m) * NSEC_PER_SEC;
+ 	state->duty_cycle = DIV_ROUND_UP_ULL(tmp, clk_rate);
+-	tmp = ((u64)(ent_cycle) * prescale_k << div_m) * NSEC_PER_SEC;
++	tmp = ((u64)ent_cycle * prescale_k << div_m) * NSEC_PER_SEC;
+ 	state->period = DIV_ROUND_UP_ULL(tmp, clk_rate);
+@@ -179,11 +158,15 @@ static int sun8i_pwm_get_state(struct pwm_chip *chip,
+ static int sun8i_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
+-			    const struct pwm_state *state)
++			   const struct pwm_state *state)
+ {
+ 	struct sun8i_pwm_chip *sun8i_chip = to_sun8i_pwm_chip(chip);
+-	u64 bus_rate, hosc_rate, val, ent_cycle, act_cycle;
+-	u32 clk_gate, clk_cfg, pwm_en, ctl, reg_period;
+-	u32 prescale_k, div_m;
+-	u64 clk_src_rate;
+-	u8 clk_src;
++	u32 clk_gate, clk_cfg, pwm_en, ctl, reg_period, peer_mask = 0;
++	u32 prescale_k, div_m, limit = SUN8I_PWM_CYCLES_MAX;
++	u64 rate, val, ent_cycle, act_cycle, max_cycles;
++	unsigned int peer = pwm->hwpwm ^ 1;
++	bool shared;
++	int ret;
+ 
++	ret = sun8i_pwm_check_mode(sun8i_chip, pwm->hwpwm);
++	if (ret)
++		return ret;
+ 	pwm_en = sun8i_pwm_readl(sun8i_chip, SUN8I_PWM_ENABLE);
+@@ -192,8 +175,7 @@ static int sun8i_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
+ 	if (!state->enabled) {
+-		if (state->enabled != pwm->state.enabled) {
+-			clk_gate &= ~SUN8I_PWM_CLK_GATE_GATING(pwm->hwpwm);
+-			pwm_en &= ~SUN8I_PWM_ENABLE_EN(pwm->hwpwm);
+-			sun8i_pwm_writel(sun8i_chip, pwm_en, SUN8I_PWM_ENABLE);
+-			sun8i_pwm_writel(sun8i_chip, clk_gate, SUN8I_PWM_CLK_GATE);
+-		}
++		pwm_en &= ~SUN8I_PWM_ENABLE_EN(pwm->hwpwm);
++		clk_gate &= ~(SUN8I_PWM_CLK_GATE_GATING(pwm->hwpwm) |
++			      SUN8I_PWM_CLK_GATE_BYPASS(pwm->hwpwm));
++		sun8i_pwm_writel(sun8i_chip, pwm_en, SUN8I_PWM_ENABLE);
++		sun8i_pwm_writel(sun8i_chip, clk_gate, SUN8I_PWM_CLK_GATE);
+ 		return 0;
+@@ -202,88 +184,62 @@ static int sun8i_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
+ 	ctl = sun8i_pwm_readl(sun8i_chip, SUN8I_PWM_CTL(pwm->hwpwm));
++	if (ctl & SUN8I_PWM_CTL_PERIOD_BUSY)
++		return -EBUSY;
++
++	if (peer < chip->npwm)
++		peer_mask = BIT(peer);
++	/* The core serializes all channels through the pwm_chip lock. */
++	shared = (pwm_en | (clk_gate >> 16) |
++		  sun8i_pwm_readl(sun8i_chip, SUN8I_PWM_CAPTURE_ENABLE)) & peer_mask;
+ 	clk_cfg = sun8i_pwm_readl(sun8i_chip, SUN8I_PWM_CLK_CFG(pwm->hwpwm / 2));
+-	hosc_rate = clk_get_rate(sun8i_chip->clk_hosc);
+-	bus_rate = clk_get_rate(sun8i_chip->clk_apb);
+-
+-	/*
+-	 * Clock selection for a PWM pair:
+-	 *
+-	 * This PWM controller groups channels in pairs,
+-	 * where CLK_SRC and DIV_M are shared between the two channels.
+-	 * If the sibling channel is already enabled,
+-	 * we must keep the existing clock configuration for this pair.
+-	 *
+-	 * If the sibling is disabled, we are free to pick a clock
+-	 * for the pair. Using the faster clock source
+-	 * improves the achievable maximum PWM frequency and generally
+-	 * gives better duty_cycle resolution for a given period.
+-	 */
+-
+-	if (pwm_en & SUN8I_PWM_ENABLE_EN(pwm->hwpwm ^ 1)) {
+-		/* Use the current clock settings */
+-		clk_src = FIELD_GET(SUN8I_PWM_CLK_CFG_SRC, clk_cfg);
+-		clk_src_rate = clk_src == SUN8I_PWM_CLK_SRC_BUS ? bus_rate : hosc_rate;
+-		val = mul_u64_u64_div_u64(state->period, clk_src_rate,
+-					  NSEC_PER_SEC);
+-
++	if (state->duty_cycle == state->period)
++		/* The duty register cannot encode 65536 active cycles. */
++		limit--;
++	max_cycles = (u64)limit * 256 * 256;
++	if (shared) {
++		rate = sun8i_pwm_rate(sun8i_chip, clk_cfg);
+ 		div_m = FIELD_GET(SUN8I_PWM_CLK_CFG_DIV_M, clk_cfg);
+-	} else {
+-		/* Use the faster clock source */
+-		if (bus_rate > hosc_rate) {
+-			clk_src = SUN8I_PWM_CLK_SRC_BUS;
+-			clk_src_rate = bus_rate;
+-		} else {
+-			clk_src = SUN8I_PWM_CLK_SRC_HOSC;
+-			clk_src_rate = hosc_rate;
+-		}
+-
+-		val = mul_u64_u64_div_u64(state->period, clk_src_rate, NSEC_PER_SEC);
+-		/*
+-		 * If the calculated value is ≤ 1, the period is too short
+-		 * for proper PWM operation
+-		 */
+-		if (val <= 1)
+-			return -EINVAL;
+-
+-		div_m = fls(DIV_ROUND_DOWN_ULL(val, SUN8I_PWM_MAGIC));
+ 		if (div_m > SUN8I_PWM_CLK_DIV_M_MAX)
+ 			return -EINVAL;
+-
+-		/* Set up the CLK_DIV_M and clock CLK_SRC */
+-		clk_cfg = FIELD_PREP(SUN8I_PWM_CLK_CFG_DIV_M, div_m);
+-		clk_cfg |= FIELD_PREP(SUN8I_PWM_CLK_CFG_SRC, clk_src);
+-
+-		sun8i_pwm_writel(sun8i_chip, clk_cfg, SUN8I_PWM_CLK_CFG(pwm->hwpwm / 2));
++	} else {
++		u64 hosc_rate = clk_get_rate(sun8i_chip->clk_hosc);
++		u64 bus_rate = clk_get_rate(sun8i_chip->clk_apb);
++		u32 src;
++
++		/* Prefer the faster source, unless the requested period is too long. */
++		if (bus_rate && state->period <=
++		    div64_u64(max_cycles * NSEC_PER_SEC, bus_rate) &&
++		    (bus_rate > hosc_rate || !hosc_rate || state->period >
++		     div64_u64(max_cycles * NSEC_PER_SEC, hosc_rate)))
++			src = SUN8I_PWM_CLK_CFG_SRC_BUS;
++		else
++			src = SUN8I_PWM_CLK_CFG_SRC_HOSC;
++		clk_cfg &= ~SUN8I_PWM_CLK_CFG_SRC;
++		clk_cfg |= FIELD_PREP(SUN8I_PWM_CLK_CFG_SRC, src);
++		rate = src == SUN8I_PWM_CLK_CFG_SRC_BUS ? bus_rate : hosc_rate;
++		div_m = 0;
+ 	}
+-
+-	/* Calculate prescale_k and determine the number of cycles for a full PWM period */
+-	ent_cycle = val >> div_m;
+-	prescale_k = DIV_ROUND_DOWN_ULL(ent_cycle, SUN8I_PWM_DIV_CONST);
+-	if (prescale_k > SUN8I_PWM_CTL_PRESCAL_K_MAX)
+-		prescale_k = SUN8I_PWM_CTL_PRESCAL_K_MAX;
+-
+-	do_div(ent_cycle, prescale_k + 1);
+-
+-	/* ent_cycle must not be zero */
+-	if (ent_cycle == 0)
++	/* Bound the multiplication and reject periods outside the hardware range. */
++	if (!rate || state->period > div64_u64(max_cycles * NSEC_PER_SEC, rate))
+ 		return -EINVAL;
+-
+-	/* For N cycles, PPRx.PWM_ENTIRE_CYCLE = (N-1) */
+-	reg_period = FIELD_PREP(SUN8I_PWM_PERIOD_ENTIRE_CYCLE, ent_cycle - 1);
+-
+-	/* Calculate the active cycles (duty cycle) */
+-	val = mul_u64_u64_div_u64(state->duty_cycle, clk_src_rate,
+-				  NSEC_PER_SEC);
+-	act_cycle = val >> div_m;
+-	do_div(act_cycle, prescale_k + 1);
+-
+-	/*
+-	 * The formula of the output period and the duty-cycle for PWM are as follows.
+-	 * T period = PWM0_PRESCALE_K / PWM01_CLK * (PPR0.PWM_ENTIRE_CYCLE + 1)
+-	 * T high-level = PWM0_PRESCALE_K / PWM01_CLK * PPR0.PWM_ACT_CYCLE
+-	 * Duty-cycle = T high-level / T period
+-	 */
+-	reg_period |= FIELD_PREP(SUN8I_PWM_PERIOD_ACT_CYCLE, act_cycle);
+-	sun8i_pwm_writel(sun8i_chip, reg_period, SUN8I_PWM_PERIOD(pwm->hwpwm));
+-
+-	ctl = FIELD_PREP(SUN8I_PWM_CTL_PRESCAL_K, prescale_k);
++	val = mul_u64_u64_div_u64(state->period, rate, NSEC_PER_SEC);
++	if (!shared) {
++		while ((val >> div_m) > (u64)limit * 256)
++			div_m++;
++	}
++	val >>= div_m;
++	prescale_k = DIV_ROUND_UP_ULL(val, limit);
++	if (!prescale_k || prescale_k > 256)
++		return -EINVAL;
++	ent_cycle = div64_u64(val, prescale_k);
++	if (!ent_cycle)
++		return -EINVAL;
++	act_cycle = mul_u64_u64_div_u64(state->duty_cycle, rate, NSEC_PER_SEC);
++	act_cycle = div64_u64(act_cycle >> div_m, prescale_k);
++	act_cycle = min(act_cycle, ent_cycle);
++	reg_period = FIELD_PREP(SUN8I_PWM_PERIOD_ENTIRE_CYCLE, ent_cycle - 1) |
++		FIELD_PREP(SUN8I_PWM_PERIOD_ACT_CYCLE, act_cycle);
++	clk_cfg &= ~SUN8I_PWM_CLK_CFG_DIV_M;
++	clk_cfg |= FIELD_PREP(SUN8I_PWM_CLK_CFG_DIV_M, div_m);
++	ctl &= ~(SUN8I_PWM_CTL_PRESCAL_K | SUN8I_PWM_CTL_ACT_STA);
++	ctl |= FIELD_PREP(SUN8I_PWM_CTL_PRESCAL_K, prescale_k - 1);
+ 	if (state->polarity == PWM_POLARITY_NORMAL)
+@@ -291,11 +247,12 @@ static int sun8i_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
+ 
++	/* Finish validation before changing any hardware, then stop this channel. */
++	sun8i_pwm_writel(sun8i_chip, pwm_en & ~BIT(pwm->hwpwm), SUN8I_PWM_ENABLE);
++	clk_gate &= ~SUN8I_PWM_CLK_GATE_BYPASS(pwm->hwpwm);
++	clk_gate |= SUN8I_PWM_CLK_GATE_GATING(pwm->hwpwm);
++	sun8i_pwm_writel(sun8i_chip, clk_gate, SUN8I_PWM_CLK_GATE);
++	if (!shared)
++		sun8i_pwm_writel(sun8i_chip, clk_cfg, SUN8I_PWM_CLK_CFG(pwm->hwpwm / 2));
+ 	sun8i_pwm_writel(sun8i_chip, ctl, SUN8I_PWM_CTL(pwm->hwpwm));
+-
+-	if (state->enabled != pwm->state.enabled) {
+-		clk_gate &= ~SUN8I_PWM_CLK_GATE_BYPASS(pwm->hwpwm);
+-		clk_gate |= SUN8I_PWM_CLK_GATE_GATING(pwm->hwpwm);
+-		pwm_en |= SUN8I_PWM_ENABLE_EN(pwm->hwpwm);
+-		sun8i_pwm_writel(sun8i_chip, pwm_en, SUN8I_PWM_ENABLE);
+-		sun8i_pwm_writel(sun8i_chip, clk_gate, SUN8I_PWM_CLK_GATE);
+-	}
++	sun8i_pwm_writel(sun8i_chip, reg_period, SUN8I_PWM_PERIOD(pwm->hwpwm));
++	sun8i_pwm_writel(sun8i_chip, pwm_en | BIT(pwm->hwpwm), SUN8I_PWM_ENABLE);
+ 
+@@ -324,6 +281,6 @@ static int sun8i_pwm_probe(struct platform_device *pdev)
+ 
+-	ret = of_property_read_u32(pdev->dev.of_node, "allwinner,npwms", &npwm);
++	ret = of_property_read_u32(pdev->dev.of_node, "npwms", &npwm);
+ 	if (ret < 0)
+ 		return dev_err_probe(&pdev->dev, ret,
+-				     "Failed to get allwinner,npwms\n");
++				     "Failed to get npwms\n");
+ 
+@@ -331,3 +288,3 @@ static int sun8i_pwm_probe(struct platform_device *pdev)
+ 		return dev_err_probe(&pdev->dev, -EINVAL,
+-				     "Invalid allwinner,npwms\n");
++				     "Invalid npwms\n");
+ 
+-- 
+2.54.0 (Apple Git-157)
+
