@@ -1,0 +1,37 @@
+From 91ba1e4594d347ba49394f15d4dd96fb26707d7b Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 17:27:25 +0100
+Subject: [PATCH] dt-bindings: display: allow the A523 HDMI audio DAI
+
+Describe the transmitter's internal I2S audio codec endpoint.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ .../bindings/display/allwinner,sun55i-a523-dw-hdmi.yaml       | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/display/allwinner,sun55i-a523-dw-hdmi.yaml b/Documentation/devicetree/bindings/display/allwinner,sun55i-a523-dw-hdmi.yaml
+index 42ca8b5..05abe84 100644
+--- a/Documentation/devicetree/bindings/display/allwinner,sun55i-a523-dw-hdmi.yaml
++++ b/Documentation/devicetree/bindings/display/allwinner,sun55i-a523-dw-hdmi.yaml
+@@ -52,6 +52,9 @@ properties:
+   hvcc-supply:
+     description: 1.8 V analog supply
+ 
++  "#sound-dai-cells":
++    const: 0
++
+   ports:
+     $ref: /schemas/graph.yaml#/properties/ports
+     properties:
+@@ -103,6 +106,7 @@ examples:
+         phys = <&hdmi_phy>;
+         phy-names = "phy";
+         hvcc-supply = <&reg_cldo1>;
++        #sound-dai-cells = <0>;
+ 
+         ports {
+             #address-cells = <1>;
+-- 
+2.54.0 (Apple Git-157)
+

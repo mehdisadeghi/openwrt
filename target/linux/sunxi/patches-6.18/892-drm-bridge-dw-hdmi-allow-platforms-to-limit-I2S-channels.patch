@@ -1,0 +1,70 @@
+From 011db3a443d7fd8d96e2723b8c6b131e8437e9c1 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 17:27:25 +0100
+Subject: [PATCH] drm/bridge: dw-hdmi: allow platforms to limit I2S channels
+
+Propagate an optional platform channel limit to the HDMI codec. Keep
+eight channels when the limit is zero so existing platforms retain their
+advertised capabilities.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ drivers/gpu/drm/bridge/synopsys/dw-hdmi-audio.h     | 1 +
+ drivers/gpu/drm/bridge/synopsys/dw-hdmi-i2s-audio.c | 2 +-
+ drivers/gpu/drm/bridge/synopsys/dw-hdmi.c           | 1 +
+ include/drm/bridge/dw_hdmi.h                        | 2 ++
+ 4 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/bridge/synopsys/dw-hdmi-audio.h b/drivers/gpu/drm/bridge/synopsys/dw-hdmi-audio.h
+index f72d272..f616e34 100644
+--- a/drivers/gpu/drm/bridge/synopsys/dw-hdmi-audio.h
++++ b/drivers/gpu/drm/bridge/synopsys/dw-hdmi-audio.h
+@@ -14,6 +14,7 @@ struct dw_hdmi_audio_data {
+ 
+ struct dw_hdmi_i2s_audio_data {
+ 	struct dw_hdmi *hdmi;
++	unsigned int max_i2s_channels;
+ 
+ 	void (*write)(struct dw_hdmi *hdmi, u8 val, int offset);
+ 	u8 (*read)(struct dw_hdmi *hdmi, int offset);
+diff --git a/drivers/gpu/drm/bridge/synopsys/dw-hdmi-i2s-audio.c b/drivers/gpu/drm/bridge/synopsys/dw-hdmi-i2s-audio.c
+index 2c903c9..f87adf7 100644
+--- a/drivers/gpu/drm/bridge/synopsys/dw-hdmi-i2s-audio.c
++++ b/drivers/gpu/drm/bridge/synopsys/dw-hdmi-i2s-audio.c
+@@ -197,7 +197,7 @@ static int snd_dw_hdmi_probe(struct platform_device *pdev)
+ 	memset(&pdata, 0, sizeof(pdata));
+ 	pdata.ops		= &dw_hdmi_i2s_ops;
+ 	pdata.i2s		= 1;
+-	pdata.max_i2s_channels	= 8;
++	pdata.max_i2s_channels	= audio->max_i2s_channels ?: 8;
+ 	pdata.data		= audio;
+ 
+ 	memset(&pdevinfo, 0, sizeof(pdevinfo));
+diff --git a/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c b/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
+index 748ed62..87336ac 100644
+--- a/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
++++ b/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
+@@ -3535,6 +3535,7 @@ struct dw_hdmi *dw_hdmi_probe(struct platform_device *pdev,
+ 		struct dw_hdmi_i2s_audio_data audio;
+ 
+ 		audio.hdmi	= hdmi;
++		audio.max_i2s_channels = plat_data->max_i2s_channels;
+ 		audio.get_eld	= hdmi_audio_get_eld;
+ 		audio.write	= hdmi_writeb;
+ 		audio.read	= hdmi_readb;
+diff --git a/include/drm/bridge/dw_hdmi.h b/include/drm/bridge/dw_hdmi.h
+index 6a46baa..0735efd 100644
+--- a/include/drm/bridge/dw_hdmi.h
++++ b/include/drm/bridge/dw_hdmi.h
+@@ -131,6 +131,8 @@ struct dw_hdmi_plat_data {
+ 	unsigned long input_bus_encoding;
+ 	bool use_drm_infoframe;
+ 	bool ycbcr_420_allowed;
++	/* Maximum wired I2S channels; zero retains the default of eight. */
++	unsigned int max_i2s_channels;
+ 
+ 	/*
+ 	 * Private data passed to all the .mode_valid() and .configure_phy()
+-- 
+2.54.0 (Apple Git-157)
+

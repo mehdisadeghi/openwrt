@@ -1,0 +1,60 @@
+From 488c0b58470603db9af84605d040a02164cb59fc Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 17:27:25 +0100
+Subject: [PATCH] arm64: dts: allwinner: connect Cubie A5E HDMI audio
+
+Connect the existing I2S2 controller and MCU DMA request 5 to the HDMI
+codec, matching the pinned A523 vendor device tree. Use CPU-provided
+clocks with two 32-bit slots and no external header pin claims. A 128fs
+MCLK ratio permits the I2S driver's supported dividers across its
+sample-rate families.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ .../dts/allwinner/sun55i-a527-cubie-a5e.dts   | 23 +++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+index c86b148..59d2962 100644
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+@@ -39,6 +39,25 @@
+ 		};
+ 	};
+ 
++	hdmi_sound: sound-hdmi {
++		compatible = "simple-audio-card";
++		simple-audio-card,name = "Cubie A5E HDMI";
++		simple-audio-card,format = "i2s";
++		simple-audio-card,mclk-fs = <128>;
++		simple-audio-card,bitclock-master = <&hdmi_audio_cpu>;
++		simple-audio-card,frame-master = <&hdmi_audio_cpu>;
++
++		hdmi_audio_cpu: simple-audio-card,cpu {
++			sound-dai = <&i2s2>;
++			dai-tdm-slot-num = <2>;
++			dai-tdm-slot-width = <32>;
++		};
++
++		simple-audio-card,codec {
++			sound-dai = <&hdmi>;
++		};
++	};
++
+ 	leds {
+ 		compatible = "gpio-leds";
+ 
+@@ -181,6 +200,10 @@
+ 	};
+ };
+ 
++&i2s2 {
++	status = "okay";
++};
++
+ &mdio0 {
+ 	ext_rgmii0_phy: ethernet-phy@1 {
+ 		compatible = "ethernet-phy-ieee802.3-c22";
+-- 
+2.54.0 (Apple Git-157)
+

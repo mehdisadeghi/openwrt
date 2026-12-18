@@ -1,0 +1,50 @@
+From 97137cf8072f68c140777551a987c52a61972e5b Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 17:27:25 +0100
+Subject: [PATCH] drm/sun4i: limit initial A523 HDMI audio to stereo
+
+The current R329-compatible I2S driver programs the first serial output.
+Advertise only the two channels carried by that output with the board's
+two-slot I2S link.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ drivers/gpu/drm/sun4i/sun8i_dw_hdmi.c | 2 ++
+ drivers/gpu/drm/sun4i/sun8i_dw_hdmi.h | 1 +
+ 2 files changed, 3 insertions(+)
+
+diff --git a/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.c b/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.c
+index 8318590..6229bd2 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.c
++++ b/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.c
+@@ -202,6 +202,7 @@ static int sun8i_dw_hdmi_bind(struct device *dev, struct device *master,
+ 
+ 	plat_data->mode_valid = hdmi->quirks->mode_valid;
+ 	plat_data->use_drm_infoframe = hdmi->quirks->use_drm_infoframe;
++	plat_data->max_i2s_channels = hdmi->quirks->max_i2s_channels;
+ 	sun8i_hdmi_phy_set_ops(hdmi->phy, plat_data);
+ 
+ 	platform_set_drvdata(pdev, hdmi);
+@@ -269,6 +270,7 @@ static const struct sun8i_dw_hdmi_quirks sun50i_h6_quirks = {
+ 
+ static const struct sun8i_dw_hdmi_quirks sun55i_a523_quirks = {
+ 	.mode_valid = sun55i_dw_hdmi_mode_valid,
++	.max_i2s_channels = 2,
+ 	.use_drm_infoframe = true,
+ 	.no_tmds_clock = true,
+ };
+diff --git a/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.h b/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.h
+index f748807..f3330a0 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.h
++++ b/drivers/gpu/drm/sun4i/sun8i_dw_hdmi.h
+@@ -179,6 +179,7 @@ struct sun8i_dw_hdmi_quirks {
+ 					   const struct drm_display_mode *mode);
+ 	unsigned int use_drm_infoframe : 1;
+ 	unsigned int no_tmds_clock : 1;
++	unsigned int max_i2s_channels;
+ };
+ 
+ struct sun8i_dw_hdmi {
+-- 
+2.54.0 (Apple Git-157)
+
