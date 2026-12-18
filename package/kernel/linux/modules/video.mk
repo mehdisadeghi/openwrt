@@ -776,11 +776,14 @@ endef
 $(eval $(call KernelPackage,drm-dw-mipi-dsi2))
 
 
+
 define KernelPackage/drm-panfrost
   SUBMENU:=$(VIDEO_MENU)
   TITLE:=Panfrost (ARM Mali Midgard/Bifrost GPU) DRM support
-  DEPENDS:=video-support @TARGET_rockchip_armv8 +kmod-drm-sched +kmod-drm-shmem-helper
-  KCONFIG:=CONFIG_DRM_PANFROST
+  DEPENDS:=video-support @(TARGET_rockchip_armv8||TARGET_sunxi_cortexa53) \
+	+kmod-drm-sched +kmod-drm-shmem-helper
+  KCONFIG:=CONFIG_DRM_PANFROST \
+	CONFIG_DEVFREQ_GOV_SIMPLE_ONDEMAND=y
   FILES:=$(LINUX_DIR)/drivers/gpu/drm/panfrost/panfrost.ko
   AUTOLOAD:=$(call AutoProbe,panfrost)
 endef
