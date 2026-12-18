@@ -300,3 +300,18 @@ define KernelPackage/sound-sun55i-a523-codec/description
 endef
 
 $(eval $(call KernelPackage,sound-sun55i-a523-codec))
+
+define KernelPackage/sound-sun50i-dmic
+  TITLE:=Allwinner Digital Microphone (DMIC)
+  KCONFIG:=CONFIG_SND_SUN50I_DMIC
+  FILES:=$(LINUX_DIR)/sound/soc/sunxi/sun50i-dmic.ko
+  AUTOLOAD:=$(call AutoLoad,66,sun50i-dmic,1)
+  DEPENDS:=@TARGET_sunxi +kmod-sound-soc-core
+  $(call AddDepends/sound)
+endef
+
+define KernelPackage/sound-sun50i-dmic/description
+  Allwinner DMIC support (incl. A523 compatible)
+endef
+
+$(eval $(call KernelPackage,sound-sun50i-dmic))

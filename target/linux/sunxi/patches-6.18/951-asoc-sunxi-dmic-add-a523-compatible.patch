@@ -1,0 +1,60 @@
+From: Parity Audio Subsystem <parity@localhost>
+Subject: [PATCH] ASoC: sunxi: dmic: Add support for the A523 DMIC
+
+The A523/A527 (sun55i-a523) MCU subsystem contains a DMIC block at
+0x07111000 whose register layout matches the H6 DMIC (same offsets up
+to the version register at 0x50, same FIFO/HPF/volume controls).  The
+existing sun50i-dmic driver does not use interrupts at all, so the
+block is register-compatible; just add the compatible.
+
+Note the vendor device tree for the A523 DMIC carries no interrupts
+property, hence the binding makes it optional for this compatible.
+
+Signed-off-by: Parity Audio Subsystem <parity@localhost>
+---
+ .../bindings/sound/allwinner,sun50i-h6-dmic.yaml | 8 ++++++--
+ sound/soc/sunxi/sun50i-dmic.c                    | 3 +++
+ 2 files changed, 9 insertions(+), 2 deletions(-)
+--- a/Documentation/devicetree/bindings/sound/allwinner,sun50i-h6-dmic.yaml	2026-12-06 01:09:31.000000000 +0100
++++ b/Documentation/devicetree/bindings/sound/allwinner,sun50i-h6-dmic.yaml	2026-12-17 15:03:59.752792427 +0100
+@@ -20,6 +20,7 @@
+               - allwinner,sun20i-d1-dmic
+           - const: allwinner,sun50i-h6-dmic
+       - const: allwinner,sun50i-h6-dmic
++      - const: allwinner,sun55i-a523-dmic
+ 
+   "#sound-dai-cells":
+     const: 0
+@@ -51,11 +52,19 @@
+   resets:
+     maxItems: 1
+ 
++if:
++  properties:
++    compatible:
++      contains:
++        const: allwinner,sun55i-a523-dmic
++then:
++  properties:
++    interrupts: false
++
+ required:
+   - "#sound-dai-cells"
+   - compatible
+   - reg
+-  - interrupts
+   - clocks
+   - clock-names
+   - dmas
+--- a/sound/soc/sunxi/sun50i-dmic.c	2026-12-06 01:09:31.000000000 +0100
++++ b/sound/soc/sunxi/sun50i-dmic.c	2026-12-17 15:03:59.735110723 +0100
+@@ -281,6 +281,9 @@
+ 	{
+ 		.compatible = "allwinner,sun50i-h6-dmic",
+ 	},
++	{
++		.compatible = "allwinner,sun55i-a523-dmic",
++	},
+ 	{ /* sentinel */ }
+ };
+ MODULE_DEVICE_TABLE(of, sun50i_dmic_of_match);
