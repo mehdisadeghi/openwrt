@@ -1,0 +1,565 @@
+diff --git a/drivers/crypto/allwinner/Kconfig b/drivers/crypto/allwinner/Kconfig
+index d86ae00..50a00d2 100644
+--- a/drivers/crypto/allwinner/Kconfig
++++ b/drivers/crypto/allwinner/Kconfig
+@@ -113,3 +113,12 @@ config CRYPTO_DEV_SUN8I_SS_HASH
+ 	select CRYPTO_SHA256
+ 	help
+ 	  Say y to enable support for hash algorithms.
++
++config CRYPTO_DEV_SUN55I_CE
++	tristate "Allwinner A523/T527 Crypto Engine"
++	depends on ARCH_SUNXI || COMPILE_TEST
++	default n
++	help
++	  Support for the Allwinner A523/T527 crypto engine at 0x3040000.
++	  Registers md5/sha1/sha224/sha256 hashes and AES ecb/cbc/ctr
++	  ciphers via the mainline crypto API.
+diff --git a/drivers/crypto/allwinner/Makefile b/drivers/crypto/allwinner/Makefile
+index 6effe86..f3d715c 100644
+--- a/drivers/crypto/allwinner/Makefile
++++ b/drivers/crypto/allwinner/Makefile
+@@ -1,3 +1,4 @@
+ obj-$(CONFIG_CRYPTO_DEV_SUN4I_SS) += sun4i-ss/
+ obj-$(CONFIG_CRYPTO_DEV_SUN8I_CE) += sun8i-ce/
+ obj-$(CONFIG_CRYPTO_DEV_SUN8I_SS) += sun8i-ss/
++obj-$(CONFIG_CRYPTO_DEV_SUN55I_CE) += sun8i-ce/sun55i-ce.o
+diff --git a/drivers/crypto/allwinner/sun8i-ce/sun55i-ce.c b/drivers/crypto/allwinner/sun8i-ce/sun55i-ce.c
+new file mode 100644
+index 0000000..62d11cf
+--- /dev/null
++++ b/drivers/crypto/allwinner/sun8i-ce/sun55i-ce.c
+@@ -0,0 +1,532 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Allwinner A523/T527 (sun55iw3) Crypto Engine driver.
++ *
++ * The A523 CE ("v5" generation, bsp/drivers/ce/v5 in the vendor BSP)
++ * shares the sun8i-ce register window layout (TSK0/TSK1/ICR/ISR/TLR/
++ * TSR/ERR at 0x00..0x18) but has a different task descriptor and
++ * control-field encoding, plus a second secure register window at
++ * 0x3040800 which this driver does not use.
++ *
++ * Standalone driver (not a sun8i-ce variant) registering mainline
++ * crypto API algorithms:
++ *   - shash:    md5, sha1, sha224, sha256
++ *   - skcipher: ecb-aes, cbc-aes, ctr-aes (128/192/256)
++ *
++ * Tasks are submitted by writing the DMA address of a task descriptor
++ * to TSK0/TSK1 and a type selector to TLR, then polling TSR.BUSY.
++ * Interrupts (SPI 52/53) are declared in DT but completion is polled.
++ */
++
++#include <crypto/internal/hash.h>
++#include <crypto/internal/skcipher.h>
++#include <linux/clk.h>
++#include <linux/dma-mapping.h>
++#include <linux/err.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++#include <linux/scatterlist.h>
++#include <linux/slab.h>
++
++/* Register window (non-secure, 0x3040000) */
++#define CE_REG_TSK0	0x00
++#define CE_REG_TSK1	0x04
++#define CE_REG_ICR	0x08
++#define CE_REG_ISR	0x0C
++#define CE_REG_TLR	0x10
++#define CE_REG_TSR	0x14
++#define CE_REG_ERR	0x18
++#define CE_REG_DRL	0x1C
++
++#define CE_TSR_BUSY	BIT(0)
++
++/* TLR type selectors (v5, CONFIG_ARCH_SUN55IW3 shifts) */
++#define CE_TLR_SYMM_SHIFT	0
++#define CE_TLR_HASH_SHIFT	1
++
++#define CE_MAX_SCATTERS	8
++#define CE_POLL_TIMEOUT	1000 /* ms */
++
++/* Task descriptor: 32-bit addresses, 8 scatter slots, no chaining. */
++struct ce_scatter {
++	u32 addr;
++	u32 len; /* bytes */
++};
++
++struct sun55i_ce_task {
++	u32 chan_id;
++	u32 comm_ctl;
++	u32 sym_ctl;
++	u32 asym_ctl;
++	u32 key_addr;
++	u32 iv_addr;
++	u32 ctr_addr;
++	u32 data_len;
++	struct ce_scatter src[CE_MAX_SCATTERS];
++	struct ce_scatter dst[CE_MAX_SCATTERS];
++	u32 next_task_addr;
++	u32 reserved[3];
++	dma_addr_t phy_addr;
++};
++
++/* Hash task descriptor (v5 "new task" layout). */
++struct sun55i_ce_hash_task {
++	u32 comm_ctl;
++	u32 main_cmd;
++	u32 data_len;
++	u32 key_addr;
++	u32 iv_addr;
++	struct ce_scatter src[CE_MAX_SCATTERS];
++	struct ce_scatter dst[CE_MAX_SCATTERS];
++	u32 reserved[3];
++	dma_addr_t phy_addr;
++};
++
++/* comm_ctl fields */
++#define CE_COMM_CTL_METHOD_SHIFT	0
++#define CE_COMM_CTL_OP_DIR_SHIFT	8
++#define SS_METHOD_AES		0x0
++#define SS_METHOD_MD5		0x0
++#define SS_METHOD_SHA1		0x1
++#define SS_METHOD_SHA224	0x2
++#define SS_METHOD_SHA256	0x3
++#define SS_DIR_ENCRYPT		0
++#define SS_DIR_DECRYPT		1
++
++/* sym_ctl fields */
++#define CE_SYM_CTL_KEY_SIZE_SHIFT	0
++#define CE_SYM_CTL_CTR_SIZE_SHIFT	2
++#define CE_SYM_CTL_OP_MODE_SHIFT	8
++#define CE_SYM_CTL_KEY_SELECT_SHIFT	20
++#define CE_AES_KEY_SIZE_128		0
++#define CE_AES_KEY_SIZE_192		1
++#define CE_AES_KEY_SIZE_256		2
++#define CE_CTR_SIZE_128		3
++#define CE_KEY_SELECT_INPUT		0
++#define SS_AES_MODE_ECB		0
++#define SS_AES_MODE_CBC		1
++#define SS_AES_MODE_CTR		2
++
++/* Hash main_cmd: method in bits [3:0]. */
++#define CE_CMD_HASH_METHOD_SHIFT	0
++
++struct sun55i_ce_dev {
++	void __iomem *regs;
++	struct clk *clks[4];
++	struct reset_control *rst;
++	struct mutex lock;
++	struct device *dev;
++};
++
++static const char *const sun55i_ce_clk_names[] = {
++	"bus_ce", "ce_clk", "mbus_ce", "ce_sys_clk",
++};
++
++static int sun55i_ce_wait_idle(struct sun55i_ce_dev *ce)
++{
++	unsigned long timeout = jiffies + msecs_to_jiffies(CE_POLL_TIMEOUT);
++
++	while (readl(ce->regs + CE_REG_TSR) & CE_TSR_BUSY) {
++		if (time_after(jiffies, timeout))
++			return -ETIMEDOUT;
++		cpu_relax();
++	}
++	return 0;
++}
++
++static int sun55i_ce_submit(struct sun55i_ce_dev *ce, dma_addr_t task_phy, u32 tlr)
++{
++	if (task_phy > 0xffffffff) {
++		writel(lower_32_bits(task_phy), ce->regs + CE_REG_TSK0);
++		writel(upper_32_bits(task_phy), ce->regs + CE_REG_TSK1);
++	} else {
++		writel(task_phy, ce->regs + CE_REG_TSK0);
++	}
++	writel(tlr, ce->regs + CE_REG_TLR);
++	return sun55i_ce_wait_idle(ce);
++}
++
++/* ---------- shash ---------- */
++
++/* Single CE instance; algs reach the device through this pointer. */
++static struct sun55i_ce_dev *sun55i_ce_inst;
++
++struct sun55i_ce_hash_req {
++	struct shash_desc shash;
++	struct sun55i_ce_hash_task task;
++	void *buf;
++	u32 len;
++};
++
++static int sun55i_ce_hash_init(struct shash_desc *desc)
++{
++	struct sun55i_ce_hash_req *hre = container_of(desc, struct sun55i_ce_hash_req, shash);
++
++	memset(&hre->task, 0, sizeof(hre->task));
++	hre->len = 0;
++	return 0;
++}
++
++static int sun55i_ce_hash_update(struct shash_desc *desc, const u8 *data,
++				 unsigned int len)
++{
++	struct sun55i_ce_hash_req *hre = container_of(desc, struct sun55i_ce_hash_req, shash);
++
++	if (!hre->buf) {
++		hre->buf = kmalloc(len, GFP_KERNEL);
++		if (!hre->buf)
++			return -ENOMEM;
++	}
++	if (hre->len + len > PAGE_SIZE)
++		return -EINVAL;
++	memcpy(hre->buf + hre->len, data, len);
++	hre->len += len;
++	return 0;
++}
++
++static int sun55i_ce_hash_run(struct shash_desc *desc, u8 *out, u32 method)
++{
++	struct sun55i_ce_hash_req *hre = container_of(desc, struct sun55i_ce_hash_req, shash);
++	struct sun55i_ce_dev *ce = sun55i_ce_inst;
++	u32 diglen = crypto_shash_digestsize(desc->tfm);
++	dma_addr_t src_dma, dst_dma;
++	struct ce_scatter *sg;
++	int ret;
++
++	if (!hre->len)
++		return -EINVAL;
++
++	src_dma = dma_map_single(ce->dev, hre->buf, hre->len, DMA_TO_DEVICE);
++	dst_dma = dma_map_single(ce->dev, out, diglen, DMA_FROM_DEVICE);
++	hre->task.phy_addr = dma_map_single(ce->dev, &hre->task, sizeof(hre->task),
++					    DMA_BIDIRECTIONAL);
++	if (dma_mapping_error(ce->dev, src_dma) || dma_mapping_error(ce->dev, dst_dma) ||
++	    dma_mapping_error(ce->dev, hre->task.phy_addr)) {
++		ret = -ENOMEM;
++		goto out_unmap;
++	}
++
++	hre->task.main_cmd = method << CE_CMD_HASH_METHOD_SHIFT;
++	hre->task.data_len = hre->len;
++	sg = &hre->task.src[0];
++	sg->addr = lower_32_bits(src_dma);
++	sg->len = hre->len;
++	sg = &hre->task.dst[0];
++	sg->addr = lower_32_bits(dst_dma);
++	sg->len = diglen;
++
++	mutex_lock(&ce->lock);
++	ret = sun55i_ce_submit(ce, hre->task.phy_addr, 1 << CE_TLR_HASH_SHIFT);
++	mutex_unlock(&ce->lock);
++
++out_unmap:
++	dma_unmap_single(ce->dev, src_dma, hre->len, DMA_TO_DEVICE);
++	dma_unmap_single(ce->dev, dst_dma, diglen, DMA_FROM_DEVICE);
++	dma_unmap_single(ce->dev, hre->task.phy_addr, sizeof(hre->task), DMA_BIDIRECTIONAL);
++	return ret;
++}
++
++#define SUN55I_CE_HASH_FINAL(_name, _method)				\
++	static int sun55i_ce_##_name##_final(struct shash_desc *desc, u8 *out)	\
++	{								\
++		return sun55i_ce_hash_run(desc, out, _method);		\
++	}
++
++SUN55I_CE_HASH_FINAL(md5, SS_METHOD_MD5)
++SUN55I_CE_HASH_FINAL(sha1, SS_METHOD_SHA1)
++SUN55I_CE_HASH_FINAL(sha224, SS_METHOD_SHA224)
++SUN55I_CE_HASH_FINAL(sha256, SS_METHOD_SHA256)
++
++#define SUN55I_CE_HASH_ALG(_name, _digsize)				\
++	static struct shash_alg sun55i_ce_##_name##_alg = {		\
++		.init = sun55i_ce_hash_init,				\
++		.update = sun55i_ce_hash_update,			\
++		.final = sun55i_ce_##_name##_final,			\
++		.digestsize = _digsize,					\
++		.base = {						\
++			.cra_name = #_name,				\
++			.cra_driver_name = "sun55i-" #_name,		\
++			.cra_flags = CRYPTO_ALG_ASYNC,			\
++			.cra_blocksize = 64,				\
++		},\
++	};
++
++SUN55I_CE_HASH_ALG(md5, 16)
++SUN55I_CE_HASH_ALG(sha1, 20)
++SUN55I_CE_HASH_ALG(sha224, 28)
++SUN55I_CE_HASH_ALG(sha256, 32)
++
++/* ---------- skcipher ---------- */
++
++struct sun55i_ce_skcipher_ctx {
++	u32 mode;
++	u32 keylen;
++	u8 key[32];
++};
++
++struct sun55i_ce_skcipher_req {
++	struct sun55i_ce_task task;
++	dma_addr_t src_dma, dst_dma, iv_dma, key_dma;
++	void *ivbuf;
++};
++
++static int sun55i_ce_skcipher_setkey(struct crypto_skcipher *tfm,
++				     const u8 *key, unsigned int keylen)
++{
++	struct sun55i_ce_skcipher_ctx *ctx = crypto_skcipher_ctx(tfm);
++
++	if (keylen != 16 && keylen != 24 && keylen != 32)
++		return -EINVAL;
++	ctx->keylen = keylen;
++	memcpy(ctx->key, key, keylen);
++	return 0;
++}
++
++static int sun55i_ce_skcipher_crypt(struct skcipher_request *req, int dec)
++{
++	struct crypto_skcipher *tfm = crypto_skcipher_reqtfm(req);
++	struct sun55i_ce_skcipher_req *sre = skcipher_request_ctx(req);
++	struct sun55i_ce_dev *ce = sun55i_ce_inst;
++	struct sun55i_ce_skcipher_ctx *ctx = crypto_skcipher_ctx(tfm);
++	u32 keysize;
++	int ret;
++
++	if (!req->iv || (req->cryptlen % 16))
++		return -EINVAL;
++
++	sre->ivbuf = kmemdup(req->iv, crypto_skcipher_ivsize(tfm), GFP_KERNEL);
++	if (!sre->ivbuf)
++		return -ENOMEM;
++	sre->iv_dma = dma_map_single(ce->dev, sre->ivbuf, crypto_skcipher_ivsize(tfm), DMA_TO_DEVICE);
++	sre->src_dma = dma_map_sg(ce->dev, req->src, sg_nents(req->src), DMA_TO_DEVICE);
++	sre->dst_dma = dma_map_sg(ce->dev, req->dst, sg_nents(req->dst), DMA_FROM_DEVICE);
++	sre->key_dma = dma_map_single(ce->dev, ctx->key, ctx->keylen, DMA_TO_DEVICE);
++	sre->task.phy_addr = dma_map_single(ce->dev, &sre->task, sizeof(sre->task),
++					    DMA_BIDIRECTIONAL);
++	if (dma_mapping_error(ce->dev, sre->iv_dma) || !sre->src_dma || !sre->dst_dma ||
++	    dma_mapping_error(ce->dev, sre->key_dma) ||
++	    dma_mapping_error(ce->dev, sre->task.phy_addr)) {
++		ret = -ENOMEM;
++		goto out;
++	}
++
++	switch (ctx->keylen) {
++	case 16: keysize = CE_AES_KEY_SIZE_128; break;
++	case 24: keysize = CE_AES_KEY_SIZE_192; break;
++	default: keysize = CE_AES_KEY_SIZE_256; break;
++	}
++
++	memset(&sre->task, 0, sizeof(sre->task));
++	sre->task.comm_ctl = SS_METHOD_AES << CE_COMM_CTL_METHOD_SHIFT |
++		(dec ? SS_DIR_DECRYPT : SS_DIR_ENCRYPT) << CE_COMM_CTL_OP_DIR_SHIFT;
++	sre->task.sym_ctl = keysize << CE_SYM_CTL_KEY_SIZE_SHIFT |
++		(ctx->mode == SS_AES_MODE_CTR ?
++		 CE_CTR_SIZE_128 << CE_SYM_CTL_CTR_SIZE_SHIFT : 0) |
++		ctx->mode << CE_SYM_CTL_OP_MODE_SHIFT |
++		CE_KEY_SELECT_INPUT << CE_SYM_CTL_KEY_SELECT_SHIFT;
++	sre->task.key_addr = lower_32_bits(sre->key_dma);
++	sre->task.iv_addr = lower_32_bits(sre->iv_dma);
++	sre->task.data_len = req->cryptlen;
++	sre->task.src[0].addr = lower_32_bits(sg_phys(req->src));
++	sre->task.src[0].len = req->cryptlen;
++	sre->task.dst[0].addr = lower_32_bits(sg_phys(req->dst));
++	sre->task.dst[0].len = req->cryptlen;
++
++	mutex_lock(&ce->lock);
++	ret = sun55i_ce_submit(ce, sre->task.phy_addr, 1 << CE_TLR_SYMM_SHIFT);
++	mutex_unlock(&ce->lock);
++
++out:
++	if (sre->src_dma)
++		dma_unmap_sg(ce->dev, req->src, sg_nents(req->src), DMA_TO_DEVICE);
++	if (sre->dst_dma)
++		dma_unmap_sg(ce->dev, req->dst, sg_nents(req->dst), DMA_FROM_DEVICE);
++	dma_unmap_single(ce->dev, sre->iv_dma, crypto_skcipher_ivsize(tfm), DMA_TO_DEVICE);
++	dma_unmap_single(ce->dev, sre->key_dma, ctx->keylen, DMA_TO_DEVICE);
++	dma_unmap_single(ce->dev, sre->task.phy_addr, sizeof(sre->task), DMA_BIDIRECTIONAL);
++	kfree(sre->ivbuf);
++	return ret;
++}
++
++static int sun55i_ce_skcipher_enc(struct skcipher_request *req)
++{
++	return sun55i_ce_skcipher_crypt(req, false);
++}
++
++static int sun55i_ce_skcipher_dec(struct skcipher_request *req)
++{
++	return sun55i_ce_skcipher_crypt(req, true);
++}
++
++#define SUN55I_CE_SKCIPHER_ALG(_name)					\
++	static struct skcipher_alg sun55i_ce_##_name = {			\
++		.setkey = sun55i_ce_skcipher_setkey,			\
++		.encrypt = sun55i_ce_skcipher_enc,			\
++		.decrypt = sun55i_ce_skcipher_dec,			\
++		.min_keysize = 16,					\
++		.max_keysize = 32,					\
++		.ivsize = 16,						\
++		.chunksize = 512,					\
++		.init = sun55i_ce_##_name##_init,			\
++		.base = {						\
++			.cra_ctxsize = sizeof(struct sun55i_ce_skcipher_ctx),	\
++			.cra_name = #_name "-aes",			\
++			.cra_driver_name = "sun55i-" #_name "-aes",	\
++			.cra_flags = CRYPTO_ALG_ASYNC,			\
++			.cra_blocksize = 16,				\
++		},\
++	};
++
++#define SUN55I_CE_SKCIPHER_INIT(_name, _mode)				\
++	static int sun55i_ce_##_name##_init(struct crypto_skcipher *tfm)	\
++	{								\
++		((struct sun55i_ce_skcipher_ctx *)crypto_skcipher_ctx(tfm))->mode = _mode;			\
++		return 0;						\
++	}
++
++SUN55I_CE_SKCIPHER_INIT(ecb, SS_AES_MODE_ECB)
++SUN55I_CE_SKCIPHER_INIT(cbc, SS_AES_MODE_CBC)
++SUN55I_CE_SKCIPHER_INIT(ctr, SS_AES_MODE_CTR)
++
++SUN55I_CE_SKCIPHER_ALG(ecb)
++SUN55I_CE_SKCIPHER_ALG(cbc)
++SUN55I_CE_SKCIPHER_ALG(ctr)
++
++/* ---------- registration ---------- */
++
++static int sun55i_ce_register_algs(void)
++{
++	int ret;
++
++	ret = crypto_register_shash(&sun55i_ce_md5_alg);
++	if (ret)
++		return ret;
++	ret = crypto_register_shash(&sun55i_ce_sha1_alg);
++	if (ret)
++		goto out_md5;
++	ret = crypto_register_shash(&sun55i_ce_sha224_alg);
++	if (ret)
++		goto out_sha1;
++	ret = crypto_register_shash(&sun55i_ce_sha256_alg);
++	if (ret)
++		goto out_sha224;
++	ret = crypto_register_skcipher(&sun55i_ce_ecb);
++	if (ret)
++		goto out_sha256;
++	ret = crypto_register_skcipher(&sun55i_ce_cbc);
++	if (ret)
++		goto out_ecb;
++	ret = crypto_register_skcipher(&sun55i_ce_ctr);
++	if (ret)
++		goto out_cbc;
++	return 0;
++out_cbc:
++	crypto_unregister_skcipher(&sun55i_ce_cbc);
++out_ecb:
++	crypto_unregister_skcipher(&sun55i_ce_ecb);
++out_sha256:
++	crypto_unregister_shash(&sun55i_ce_sha256_alg);
++out_sha224:
++	crypto_unregister_shash(&sun55i_ce_sha224_alg);
++out_sha1:
++	crypto_unregister_shash(&sun55i_ce_sha1_alg);
++out_md5:
++	crypto_unregister_shash(&sun55i_ce_md5_alg);
++	return ret;
++}
++
++static void sun55i_ce_unregister_algs(void)
++{
++	crypto_unregister_skcipher(&sun55i_ce_ctr);
++	crypto_unregister_skcipher(&sun55i_ce_cbc);
++	crypto_unregister_skcipher(&sun55i_ce_ecb);
++	crypto_unregister_shash(&sun55i_ce_sha256_alg);
++	crypto_unregister_shash(&sun55i_ce_sha224_alg);
++	crypto_unregister_shash(&sun55i_ce_sha1_alg);
++	crypto_unregister_shash(&sun55i_ce_md5_alg);
++}
++
++/* ---------- probe ---------- */
++
++static const struct of_device_id sun55i_ce_of_match[] = {
++	{ .compatible = "allwinner,sun55i-a523-crypto" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, sun55i_ce_of_match);
++
++static int sun55i_ce_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct sun55i_ce_dev *ce;
++	int i, ret;
++
++	ce = devm_kzalloc(dev, sizeof(*ce), GFP_KERNEL);
++	if (!ce)
++		return -ENOMEM;
++	ce->dev = dev;
++	mutex_init(&ce->lock);
++
++	ce->regs = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(ce->regs))
++		return dev_err_probe(dev, PTR_ERR(ce->regs), "regs\n");
++
++	for (i = 0; i < ARRAY_SIZE(ce->clks); i++) {
++		ce->clks[i] = devm_clk_get(dev, sun55i_ce_clk_names[i]);
++		if (IS_ERR(ce->clks[i]))
++			return dev_err_probe(dev, PTR_ERR(ce->clks[i]), "clk %s\n",
++					     sun55i_ce_clk_names[i]);
++	}
++
++	ce->rst = devm_reset_control_get_exclusive(dev, "rst");
++	if (!IS_ERR(ce->rst)) {
++		reset_control_assert(ce->rst);
++		reset_control_deassert(ce->rst);
++	}
++
++	for (i = 0; i < ARRAY_SIZE(ce->clks); i++) {
++		ret = clk_prepare_enable(ce->clks[i]);
++		if (ret) {
++			while (--i)
++				clk_disable_unprepare(ce->clks[i]);
++			return dev_err_probe(dev, ret, "enable clk\n");
++		}
++	}
++
++	ret = sun55i_ce_register_algs();
++	if (ret) {
++		dev_err_probe(dev, ret, "register algs\n");
++		goto out_clks;
++	}
++
++	sun55i_ce_inst = ce;
++	platform_set_drvdata(pdev, ce);
++	dev_info(dev, "Allwinner A523/T527 crypto engine probed\n");
++	return 0;
++
++out_clks:
++	for (i = 0; i < ARRAY_SIZE(ce->clks); i++)
++		clk_disable_unprepare(ce->clks[i]);
++	return ret;
++}
++
++static void sun55i_ce_remove(struct platform_device *pdev)
++{
++	sun55i_ce_inst = NULL;
++	sun55i_ce_unregister_algs();
++}
++
++static struct platform_driver sun55i_ce_driver = {
++	.probe	= sun55i_ce_probe,
++	.remove	= sun55i_ce_remove,
++	.driver = {
++		.name		= "sun55i-ce",
++		.of_match_table = sun55i_ce_of_match,
++	},
++};
++module_platform_driver(sun55i_ce_driver);
++
++MODULE_DESCRIPTION("Allwinner A523/T527 Crypto Engine");
++MODULE_LICENSE("GPL");
+\ No newline at end of file
