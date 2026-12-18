@@ -1,0 +1,58 @@
+From: meiti <meiti@local>
+Subject: [PATCH] dts: sun55i-a523: NPU: vendor compatible + OPP table
+
+The out-of-tree vipcore driver (package/kernel/sunxi-npu, adapted from
+the Allwinner BSP aw_nna_vip stack) matches "allwinner,npu", the
+compatible used by the vendor DTS (sun55iw3p1.dtsi npu@7122000). Add it
+alongside the mainline "vivante,gc" so both bind, and add the vendor
+npu-opp-table (546 MHz/920 mV, 696 MHz/1050 mV, VF-suffixed like the
+vendor table) that the driver reads via of_find_node_by_name
+("npu-opp-table", opp-<freq> nodes with opp-microvolt-vf<N>).
+---
+ arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi | 30 ++++++++++++++++++++++---
+ 1 file changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi b/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
+@@ -1795,5 +1795,5 @@
+ 		npu: npu@7122000 {
+-			compatible = "vivante,gc";
++			compatible = "vivante,gc", "allwinner,npu";
+ 			reg = <0x07122000 0x1000>;
+ 			interrupts = <GIC_SPI 199 IRQ_TYPE_LEVEL_HIGH>;
+ 			clocks = <&mcu_ccu CLK_BUS_MCU_NPU_ACLK>,
+@@ -1802,6 +1802,33 @@
+ 			clock-names = "bus", "core", "reg";
+ 			resets = <&mcu_ccu RST_BUS_MCU_NPU>;
+ 			power-domains = <&ppu PD_NPU>;
++			operating-points-v2 = <&npu_opp_table>;
++			npu-vf = <696000000>;
++			npu-setvol = <1>;
++		};
++
++		npu_opp_table: npu-opp-table {
++			compatible = "allwinner,sun55i-operating-points";
++			opp-shared;
++
++			opp-546000000 {
++				opp-hz = /bits/ 64 <546000000>;
++				opp-microvolt-vf1 = <920000>;
++				opp-microvolt-vf12 = <920000>;
++				opp-microvolt-vf2 = <920000>;
++				opp-microvolt-vf21 = <920000>;
++				opp-microvolt-vf3 = <920000>;
++				opp-microvolt-vf31 = <920000>;
++				opp-microvolt-vf32 = <920000>;
++				opp-microvolt-vf4 = <920000>;
++				opp-microvolt-vf5 = <920000>;
++				opp-microvolt-vf52 = <920000>;
++			};
++
++			opp-696000000 {
++				opp-hz = /bits/ 64 <696000000>;
++				opp-microvolt-vf1 = <1050000>;
++			};
+ 		};
+ 
+ 		cpu_ccu: clock-controller@8817000 {
