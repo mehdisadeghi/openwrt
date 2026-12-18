@@ -47,6 +47,17 @@ endef
 $(eval $(call KernelPackage,iio-kfifo-buf))
 
 
+define KernelPackage/industrialio-adc
+  TITLE:=Industrial I/O ADC helpers
+  HIDDEN:=1
+  KCONFIG:=CONFIG_IIO_ADC_HELPER
+  FILES:=$(LINUX_DIR)/drivers/iio/adc/industrialio-adc.ko
+  $(call AddDepends/iio)
+endef
+
+$(eval $(call KernelPackage,industrialio-adc))
+
+
 define KernelPackage/industrialio-backend
   TITLE:=IIO Backend support
   HIDDEN:=1
@@ -440,6 +451,22 @@ define KernelPackage/iio-si7020/description
 endef
 
 $(eval $(call KernelPackage,iio-si7020))
+
+
+define KernelPackage/iio-sun20i-gpadc
+  TITLE:=Allwinner D1 and A523 general purpose ADC
+  DEPENDS:=@TARGET_sunxi
+  KCONFIG:=CONFIG_SUN20I_GPADC
+  FILES:=$(LINUX_DIR)/drivers/iio/adc/sun20i-gpadc-iio.ko
+  AUTOLOAD:=$(call AutoProbe,sun20i-gpadc-iio)
+  $(call AddDepends/iio,+kmod-industrialio-adc)
+endef
+
+define KernelPackage/iio-sun20i-gpadc/description
+ Support for the general purpose ADC found in Allwinner D1 and A523 SoCs.
+endef
+
+$(eval $(call KernelPackage,iio-sun20i-gpadc))
 
 
 define KernelPackage/iio-st_accel

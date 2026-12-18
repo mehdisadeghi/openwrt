@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 20:00:00 +0100
+Subject: [PATCH] arm64: dts: allwinner: cubie-a5e: enable GPADC
+
+Channels 0 and 1 read the boot selection and board identification
+resistor networks. Channel 2 is exposed on the 40-pin header.
+
+Enable the controller and describe the three connected channels.
+
+Link: https://dl.radxa.com/cubie/a5e/docs/hw/v1.2/radxa_cubie_a5e_schematic_v1.2_20250113.pdf
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+@@ -123,6 +123,22 @@
+ 	status = "okay";
+ };
+ 
++&gpadc {
++	status = "okay";
++
++	channel@0 {
++		reg = <0>;
++	};
++
++	channel@1 {
++		reg = <1>;
++	};
++
++	channel@2 {
++		reg = <2>;
++	};
++};
++
+ &mdio0 {
+ 	ext_rgmii0_phy: ethernet-phy@1 {
+ 		compatible = "ethernet-phy-ieee802.3-c22";
