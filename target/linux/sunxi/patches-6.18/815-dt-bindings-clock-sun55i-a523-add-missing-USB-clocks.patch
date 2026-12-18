@@ -1,0 +1,25 @@
+From ee30ebe56c2a0b413219b0e5b4a778201aef6d79 Mon Sep 17 00:00:00 2001
+From: Mikhail Kalashnikov <iuncuim@gmail.com>
+Date: Sat, 16 Aug 2025 16:46:54 +0800
+Subject: [PATCH 1/7] dt-bindings: clock: sun55i-a523: add missing USB clocks
+
+Export the USB2 reference, USB3 suspend and USB3 MBUS clocks. Keep the
+existing USB3 reference clock identifier.
+
+Signed-off-by: Mikhail Kalashnikov <iuncuim@gmail.com>
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ include/dt-bindings/clock/sun55i-a523-ccu.h | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/include/dt-bindings/clock/sun55i-a523-ccu.h b/include/dt-bindings/clock/sun55i-a523-ccu.h
+index 02cc8c4..1e8d69f 100644
+--- a/include/dt-bindings/clock/sun55i-a523-ccu.h
++++ b/include/dt-bindings/clock/sun55i-a523-ccu.h
+@@ -190,2 +190,6 @@
+ 
++#define CLK_USB2		181
++#define CLK_USB3_SUSPEND	182
++#define CLK_MBUS_USB3		183
++
+ #endif /* _DT_BINDINGS_CLK_SUN55I_A523_CCU_H_ */

@@ -1,0 +1,98 @@
+From 1ba6b5fdce95fb5f42900659367309aa32e39a86 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 16:46:42 +0100
+Subject: [PATCH 7/7] arm64: dts: allwinner: cubie-a5e: add USB3 lane
+ configuration
+
+Provide a selectable USB3 configuration for the lane shared with PCIe.
+Select USB3 on the GMA340 mux, disable PCIe and use the USB3 PHY driver
+and bus-clock provider. Keep the normal device tree in PCIe mode.
+
+The USB-A connector high-speed lines remain on USB1, so retain EHCI1
+and OHCI1. The DWC3 companion high-speed PHY is a separate controller
+resource and does not replace those ports.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ arch/arm64/boot/dts/allwinner/Makefile        |  2 +
+ .../sun55i-a527-cubie-a5e-1gb-usb3.dts        |  8 ++++
+ .../allwinner/sun55i-a527-cubie-a5e-usb3.dts  | 46 +++++++++++++++++++
+ 3 files changed, 56 insertions(+)
+ create mode 100644 arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e-1gb-usb3.dts
+ create mode 100644 arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e-usb3.dts
+
+diff --git a/arch/arm64/boot/dts/allwinner/Makefile b/arch/arm64/boot/dts/allwinner/Makefile
+index b5b72f9..de97bc4 100644
+--- a/arch/arm64/boot/dts/allwinner/Makefile
++++ b/arch/arm64/boot/dts/allwinner/Makefile
+@@ -59,2 +59,4 @@ dtb-$(CONFIG_ARCH_SUNXI) += sun55i-a527-cubie-a5e-1gb.dtb
+ dtb-$(CONFIG_ARCH_SUNXI) += sun55i-a527-cubie-a5e.dtb
++dtb-$(CONFIG_ARCH_SUNXI) += sun55i-a527-cubie-a5e-1gb-usb3.dtb
++dtb-$(CONFIG_ARCH_SUNXI) += sun55i-a527-cubie-a5e-usb3.dtb
+ dtb-$(CONFIG_ARCH_SUNXI) += sun55i-h728-x96qpro+.dtb
+diff --git a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e-1gb-usb3.dts b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e-1gb-usb3.dts
+new file mode 100644
+index 0000000..ab5c9ba
+--- /dev/null
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e-1gb-usb3.dts
+@@ -0,0 +1,8 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR MIT)
++
++#include "sun55i-a527-cubie-a5e-usb3.dts"
++
++/ {
++	model = "Radxa Cubie A5E (1GB)";
++	compatible = "radxa,cubie-a5e-1gb", "allwinner,sun55i-a527";
++};
+diff --git a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e-usb3.dts b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e-usb3.dts
+new file mode 100644
+index 0000000..5a04a80
+--- /dev/null
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e-usb3.dts
+@@ -0,0 +1,46 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR MIT)
++
++#include "sun55i-a527-cubie-a5e.dts"
++
++&combophy {
++	compatible = "allwinner,sun55i-a523-usb3-pcie-phy";
++	reg = <0x04f00000 0x100000>;
++	clocks = <&ccu CLK_USB3_REF>, <&ccu CLK_MBUS_USB3>;
++	clock-names = "ref", "bus";
++	#clock-cells = <0>;
++	assigned-clocks = <&ccu CLK_USB3_REF>;
++	assigned-clock-parents = <&osc24M>;
++	assigned-clock-rates = <24000000>;
++	/delete-property/ reg-names;
++	/delete-property/ reset-names;
++	/delete-property/ phy_refclk_sel;
++	/delete-property/ phy_use_sel;
++};
++
++&dwc3 {
++	clocks = <&combophy>, <&ccu CLK_USB3_REF>,
++		 <&ccu CLK_USB3_SUSPEND>, <&ccu CLK_USB2>;
++	dr_mode = "host";
++	status = "okay";
++};
++
++&gma340_pcie {
++	status = "disabled";
++};
++
++&pcie {
++	status = "disabled";
++};
++
++&pio {
++	usb3-select-hog {
++		gpio-hog;
++		gpios = <1 6 GPIO_ACTIVE_HIGH>;
++		output-low;
++		line-name = "usb3-select";
++	};
++};
++
++&usb3_usb2phy {
++	status = "okay";
++};

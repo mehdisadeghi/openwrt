@@ -1,0 +1,49 @@
+From 541e2301cd89e126bc8f06e0a4d9db49f977a495 Mon Sep 17 00:00:00 2001
+From: Mikhail Kalashnikov <iuncuim@gmail.com>
+Date: Sat, 16 Aug 2025 16:46:54 +0800
+Subject: [PATCH 2/7] clk: sunxi-ng: a523: add missing USB clocks
+
+Add the USB2 reference gate and USB3 suspend clock. Export the existing
+USB3 MBUS gate for consumers.
+
+Signed-off-by: Mikhail Kalashnikov <iuncuim@gmail.com>
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ drivers/clk/sunxi-ng/ccu-sun55i-a523.c | 21 ++++++++++++++++++++-
+ 1 file changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/clk/sunxi-ng/ccu-sun55i-a523.c b/drivers/clk/sunxi-ng/ccu-sun55i-a523.c
+index fad583d..c68a051 100644
+--- a/drivers/clk/sunxi-ng/ccu-sun55i-a523.c
++++ b/drivers/clk/sunxi-ng/ccu-sun55i-a523.c
+@@ -1188,2 +1188,16 @@ static SUNXI_CCU_MUX_DATA_WITH_GATE(fanout2_clk, "fanout2", fanout_parents,
+ 
++static SUNXI_CCU_GATE_DATA(usb2_clk, "usb2", osc24M, 0xa80, BIT(31), 0);
++
++static const struct clk_parent_data usb3_suspend_parents[] = {
++	{ .fw_name = "losc" },
++	{ .fw_name = "hosc" },
++};
++
++static SUNXI_CCU_M_DATA_WITH_MUX_GATE(usb3_suspend_clk, "usb3-suspend",
++				    usb3_suspend_parents, 0xa88,
++				    0, 5, /* M */
++				    24, 1, /* mux */
++				    BIT(31), /* gate */
++				    0);
++
+ static const struct clk_parent_data usb3_ref_parents[] = { { .fw_name = "hosc" }, { .hw = &pll_periph0_200M_clk.hw }, { .hw = &pll_periph1_200M_clk.hw } };
+@@ -1366,2 +1380,4 @@ static struct ccu_common *sun55i_a523_ccu_clks[] = {
+ 	&usb3_ref_clk.common,
++	&usb2_clk.common,
++	&usb3_suspend_clk.common,
+ };
+@@ -1551,4 +1567,7 @@ static struct clk_hw_onecell_data sun55i_a523_hw_clks = {
+ 		[CLK_USB3_REF]		= &usb3_ref_clk.common.hw,
++		[CLK_USB2]		= &usb2_clk.common.hw,
++		[CLK_USB3_SUSPEND]	= &usb3_suspend_clk.common.hw,
++		[CLK_MBUS_USB3]		= &mbus_usb3_clk.common.hw,
+ 	},
+-	.num	= CLK_USB3_REF + 1,
++	.num	= CLK_MBUS_USB3 + 1,
+ };
