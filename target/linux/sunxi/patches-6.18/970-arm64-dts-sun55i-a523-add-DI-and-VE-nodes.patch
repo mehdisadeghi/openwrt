@@ -1,0 +1,40 @@
+From: Parity Video <parity@localhost>
+Subject: [PATCH] arm64: dts: sun55i-a523: Add DI and VE (CedarX Video Engine) nodes
+
+Add the A523 deinterlace unit and CedarX Video Engine nodes from
+the vendor BSP so the sun8i-di driver and the out-of-tree sunxi-ve
+package can bind them. Both are disabled by default.
+
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
+@@ -1535,6 +1535,30 @@
+ 			#power-domain-cells = <1>;
+ 		};
+ 
++		di: deinterlace@5400000 {
++			compatible = "allwinner,sun55i-a523-deinterlace";
++			reg = <0x05400000 0x40000>;
++			interrupts = <GIC_SPI 88 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&ccu CLK_DI>, <&ccu CLK_BUS_DI>,
++				 <&ccu CLK_PLL_VIDEO0_4X>;
++			clock-names = "clk_di", "clk_bus_di", "clk_di_parent";
++			clock-frequency = <300000000>;
++			resets = <&ccu RST_BUS_DI>;
++			status = "disabled";
++		};
++
++		ve: video-engine@1c0e000 {
++			compatible = "allwinner,sunxi-cedar-ve";
++			reg = <0x01c0e000 0x1000>, <0x03000000 0x10>;
++			interrupts = <GIC_SPI 120 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&ccu CLK_BUS_VE>, <&ccu CLK_VE>, <&ccu CLK_MBUS_VE>;
++			/* CLK_MBUS_VE (75) == vendor CLK_VE_MBUS_GATE (ve mbus gate) */
++			clock-names = "bus_ve", "ve", "mbus_ve";
++			resets = <&ccu RST_BUS_VE>;
++			reset-names = "reset_ve";
++			status = "disabled";
++		};
++
+ 		r_ccu: clock-controller@7010000 {
+ 			compatible = "allwinner,sun55i-a523-r-ccu";
+ 			reg = <0x7010000 0x250>;
