@@ -1,0 +1,297 @@
+--- /dev/null
++++ b/drivers/usb/typec/axp717-typec.c
+@@ -0,0 +1,265 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * X-Powers AXP717 (and AXP2202-compatible) PMIC USB Type-C port controller
++ *
++ * The AXP717 integrates a USB Type-C CC logic block that performs attach
++ * detection, BC1.2 detection and DRP (dual-role-port) toggling in hardware.
++ * This driver registers a typec port and a usb_role_switch for the port so
++ * that the USB device controller and host stack can follow the Type-C role
++ * resolved by the PMIC.
++ *
++ * Registers (AXP717 datasheet, section 6.15.2):
++ *   REG 19  Module enable control 2: [4] boost enable (battery -> VBUS/VMID)
++ *   REG 1E  Boost configure: [7:4] boost voltage, [3:2] disable threshold,
++ *           [1:0] output current limit
++ *   REG E3  Type-C CC mode control:
++ *           [1:0] port mode: 00 disable, 01 sink, 10 source, 11 DRP
++ *           [3:2] current mode: 00 default, 10 1.5A, 11 3.0A
++ *           [4]   DRP port prefer to be SNK
++ *           [5]   DRP port prefer to be SRC
++ *   REG E7  Type-C CC status:
++ *           [3:0] CC logic state (DISABLE, UNATTACH_SNK, ATTACHWAIT_SNK,
++ *                 ATTACH_SNK, UNATTACH_SRC, ATTACHWAIT, ATTACH_SRC,
++ *                 TRY_SRC, TRYWAIT_SNK, TRY_SNK, TRYWAIT_SRC, ...)
++ *           [5:4] source power state (POWER_IDLE/DEF/1P5A/3P0A)
++ *
++ * The AXP2202 uses the same CC register block; only the AXP717 variant is
++ * exposed by the axp20x MFD driver today.
++ *
++ * Copyright (C) 2025
++ */
++
++#include <linux/bitfield.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/mfd/axp20x.h>
++#include <linux/mod_devicetable.h>
++#include <linux/platform_device.h>
++#include <linux/usb/role.h>
++#include <linux/usb/typec.h>
++
++#define AXP717_TYPEC_PORT_MODE_MASK	GENMASK(1, 0)
++#define AXP717_TYPEC_PORT_MODE_DISABLE	0x0
++#define AXP717_TYPEC_PORT_MODE_SINK	0x1
++#define AXP717_TYPEC_PORT_MODE_SOURCE	0x2
++#define AXP717_TYPEC_PORT_MODE_DRP	0x3
++
++#define AXP717_TYPEC_CC_STATE_MASK	GENMASK(3, 0)
++
++/* REG 19 bit 4: boost enable (battery to VBUS in source role) */
++#define AXP717_BOOST_EN			BIT(4)
++
++struct axp717_typec {
++	struct device *dev;
++	struct regmap *regmap;
++	struct typec_port *port;
++	struct usb_role_switch *sw;
++};
++
++static enum usb_role axp717_typec_cc_state_to_role(unsigned int state)
++{
++	switch (state) {
++	case 0x1: /* UNATTACH_SNK */
++	case 0x2: /* ATTACHWAIT_SNK */
++	case 0x3: /* ATTACH_SNK */
++	case 0xa: /* TRYWAIT_SNK */
++	case 0xb: /* TRY_SNK */
++		return USB_ROLE_DEVICE;
++	case 0x4: /* UNATTACH_SRC */
++	case 0x5: /* ATTACHWAIT (SRC) */
++	case 0x6: /* ATTACH_SRC */
++	case 0x9: /* TRY_SRC */
++	case 0xc: /* TRYWAIT_SRC */
++		return USB_ROLE_HOST;
++	default:
++		return USB_ROLE_NONE;
++	}
++}
++
++static enum usb_role axp717_typec_get_role(struct usb_role_switch *sw)
++{
++	struct axp717_typec *tc = usb_role_switch_get_drvdata(sw);
++	unsigned int val, state;
++	int ret;
++
++	ret = regmap_read(tc->regmap, AXP717_CC_STATUS, &val);
++	if (ret)
++		return USB_ROLE_NONE;
++
++	state = FIELD_GET(AXP717_TYPEC_CC_STATE_MASK, val);
++
++	return axp717_typec_cc_state_to_role(state);
++}
++
++static int axp717_typec_set_boost(struct axp717_typec *tc, bool enable)
++{
++	return regmap_update_bits(tc->regmap, AXP717_MODULE_EN_CONTROL_2,
++				  AXP717_BOOST_EN, enable ? AXP717_BOOST_EN : 0);
++}
++
++static int axp717_typec_set_role(struct usb_role_switch *sw, enum usb_role role)
++{
++	struct axp717_typec *tc = usb_role_switch_get_drvdata(sw);
++	unsigned int mode;
++	int ret;
++
++	switch (role) {
++	case USB_ROLE_HOST:
++		mode = AXP717_TYPEC_PORT_MODE_SOURCE;
++		break;
++	case USB_ROLE_DEVICE:
++		mode = AXP717_TYPEC_PORT_MODE_SINK;
++		break;
++	default:
++		mode = AXP717_TYPEC_PORT_MODE_DISABLE;
++		break;
++	}
++
++	ret = regmap_update_bits(tc->regmap, AXP717_CC_MODE_CONTROL,
++				 AXP717_TYPEC_PORT_MODE_MASK, mode);
++	if (ret)
++		return ret;
++
++	/*
++	 * In source role the PMIC boost converter must be enabled to deliver
++	 * battery power to VBUS (datasheet section 6.9); it is disabled again
++	 * when the port sinks or is disabled.
++	 */
++	return axp717_typec_set_boost(tc, role == USB_ROLE_HOST);
++}
++
++static void axp717_typec_update_role(struct axp717_typec *tc)
++{
++	enum usb_role role = axp717_typec_get_role(tc->sw);
++
++	switch (role) {
++	case USB_ROLE_DEVICE:
++		typec_set_pwr_role(tc->port, TYPEC_SINK);
++		break;
++	case USB_ROLE_HOST:
++		typec_set_pwr_role(tc->port, TYPEC_SOURCE);
++		break;
++	default:
++		break;
++	}
++}
++
++static irqreturn_t axp717_typec_irq(int irq, void *data)
++{
++	struct axp717_typec *tc = data;
++
++	axp717_typec_update_role(tc);
++
++	return IRQ_HANDLED;
++}
++
++static int axp717_typec_probe(struct platform_device *pdev)
++{
++	struct axp717_typec *tc;
++	struct axp20x_dev *axp20x;
++	struct typec_capability cap = {
++		.type = TYPEC_PORT_DRP,
++		.data = TYPEC_PORT_DRD,
++		.revision = 0x0120,
++		.prefer_role = TYPEC_NO_PREFERRED_ROLE,
++	};
++	struct usb_role_switch_desc swdesc;
++	int irq_plugin, irq_remove, ret;
++
++	tc = devm_kzalloc(&pdev->dev, sizeof(*tc), GFP_KERNEL);
++	if (!tc)
++		return -ENOMEM;
++
++	axp20x = dev_get_drvdata(pdev->dev.parent);
++	if (!axp20x || !axp20x->regmap_irqc)
++		return -EPROBE_DEFER;
++
++	tc->dev = &pdev->dev;
++	tc->regmap = dev_get_regmap(pdev->dev.parent, NULL);
++	if (!tc->regmap)
++		return -ENODEV;
++
++	irq_plugin = platform_get_irq_byname(pdev, "TYPEC_PLUGIN");
++	if (irq_plugin < 0)
++		return irq_plugin;
++	irq_plugin = regmap_irq_get_virq(axp20x->regmap_irqc, irq_plugin);
++	if (irq_plugin < 0)
++		return irq_plugin;
++	irq_remove = platform_get_irq_byname(pdev, "TYPEC_REMOVE");
++	if (irq_remove < 0)
++		return irq_remove;
++	irq_remove = regmap_irq_get_virq(axp20x->regmap_irqc, irq_remove);
++	if (irq_remove < 0)
++		return irq_remove;
++
++	ret = devm_request_threaded_irq(tc->dev, irq_plugin, NULL,
++					axp717_typec_irq, IRQF_ONESHOT,
++					"axp717-typec-plugin", tc);
++	if (ret)
++		return ret;
++	ret = devm_request_threaded_irq(tc->dev, irq_remove, NULL,
++					axp717_typec_irq, IRQF_ONESHOT,
++					"axp717-typec-remove", tc);
++	if (ret)
++		return ret;
++
++	/* Let the hardware CC logic run as a dual-role port. */
++	ret = regmap_update_bits(tc->regmap, AXP717_CC_MODE_CONTROL,
++				 AXP717_TYPEC_PORT_MODE_MASK,
++				 AXP717_TYPEC_PORT_MODE_DRP);
++	if (ret)
++		return ret;
++
++	tc->port = typec_register_port(tc->dev, &cap);
++	if (!tc->port)
++		return -ENOMEM;
++
++	swdesc = (struct usb_role_switch_desc) {
++		.set = axp717_typec_set_role,
++		.get = axp717_typec_get_role,
++		.allow_userspace_control = true,
++		.driver_data = tc,
++		.name = "axp717-typec",
++	};
++	tc->sw = usb_role_switch_register(tc->dev, &swdesc);
++	if (IS_ERR(tc->sw)) {
++		ret = PTR_ERR(tc->sw);
++		typec_unregister_port(tc->port);
++		return ret;
++	}
++
++	/* Reflect the role the CC logic already resolved, if any. */
++	axp717_typec_update_role(tc);
++
++	platform_set_drvdata(pdev, tc);
++
++	return 0;
++}
++
++static void axp717_typec_remove(struct platform_device *pdev)
++{
++	struct axp717_typec *tc = platform_get_drvdata(pdev);
++
++	usb_role_switch_unregister(tc->sw);
++	typec_unregister_port(tc->port);
++}
++
++static const struct of_device_id axp717_typec_of_match[] = {
++	{ .compatible = "x-powers,axp717-typec" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, axp717_typec_of_match);
++
++static struct platform_driver axp717_typec_driver = {
++	.probe = axp717_typec_probe,
++	.remove = axp717_typec_remove,
++	.driver = {
++		.name = "axp717-typec",
++		.of_match_table = axp717_typec_of_match,
++	},
++};
++module_platform_driver(axp717_typec_driver);
++
++MODULE_AUTHOR("CubieA5E parity project");
++MODULE_DESCRIPTION("X-Powers AXP717 USB Type-C port controller");
++MODULE_LICENSE("GPL v2");
+--- a/drivers/usb/typec/Kconfig
++++ b/drivers/usb/typec/Kconfig
+@@ -100,6 +100,18 @@
+ 	  If you choose to build this driver as a dynamically linked module, the
+ 	  module will be called stusb160x.ko.
+ 
++config TYPEC_AXP717
++	tristate "X-Powers AXP717 USB Type-C port controller"
++	depends on MFD_AXP20X
++	depends on USB_ROLE_SWITCH || !USB_ROLE_SWITCH
++	help
++	  Say Y or M here if your system has an X-Powers AXP717 PMIC with
++	  integrated USB Type-C CC logic. The driver registers a Type-C port
++	  and a usb_role_switch for the port.
++
++	  If you choose to build this driver as a dynamically linked module, the
++	  module will be called axp717-typec.ko.
++
+ config TYPEC_WUSB3801
+ 	tristate "Willsemi WUSB3801 Type-C port controller driver"
+ 	depends on I2C
+--- a/drivers/usb/typec/Makefile
++++ b/drivers/usb/typec/Makefile
+@@ -11,4 +11,5 @@
+ obj-$(CONFIG_TYPEC_STUSB160X) 	+= stusb160x.o
+ obj-$(CONFIG_TYPEC_RT1719)	+= rt1719.o
+ obj-$(CONFIG_TYPEC_WUSB3801)	+= wusb3801.o
++obj-$(CONFIG_TYPEC_AXP717)	+= axp717-typec.o
+ obj-$(CONFIG_TYPEC)		+= mux/

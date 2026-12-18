@@ -1,0 +1,42 @@
+--- /dev/null
++++ b/Documentation/devicetree/bindings/usb/typec/axp717-typec.yaml
+@@ -0,0 +1,38 @@
++# SPDX-License-Identifier: GPL-2.0-only
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/usb/typec/axp717-typec.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: X-Powers AXP717 USB Type-C port controller
++
++description: |
++  The AXP717 PMIC integrates a USB Type-C CC logic block that performs
++  attach detection, BC1.2 detection and DRP toggling in hardware. This
++  node is a child of the axp20x MFD node and exposes a Type-C port and
++  a usb_role_switch.
++
++properties:
++  compatible:
++    const: x-powers,axp717-typec
++
++required:
++  - compatible
++
++additionalProperties: false
++
++examples:
++  - |
++    i2c {
++        #address-cells = <1>;
++        #size-cells = <0>;
++
++        pmic: power-management@34 {
++            compatible = "x-powers,axp717";
++            reg = <0x34>;
++
++            typec-port {
++                compatible = "x-powers,axp717-typec";
++            };
++        };
++    };
+\ No newline at end of file
