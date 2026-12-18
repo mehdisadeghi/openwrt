@@ -1,0 +1,22 @@
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Subject: arm64: dts: allwinner: cubie-a5e: enable SD UHS-I signalling
+
+Point the SD card I/O supply at the adjustable AXP717 CLDO1 rail, which mainline sunxi-mmc switches between 3.3 V and 1.8 V via mmc_regulator_set_vqmmc(), and advertise the UHS-I modes supported by the slot. This reproduces the vendor vqmmc33sw/vqmmc18sw behaviour without the vendor-only dual-supply properties.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+@@ -336,8 +336,12 @@
+ 
+ &mmc0 {
+ 	vmmc-supply = <&reg_cldo3>;
++	vqmmc-supply = <&reg_cldo1>;
+ 	cd-gpios = <&pio 5 6 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PF6 */
+ 	bus-width = <4>;
++	sd-uhs-sdr50;
++	sd-uhs-ddr50;
++	sd-uhs-sdr104;
+ 	status = "okay";
+ };
+ 
