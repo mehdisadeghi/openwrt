@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 14:29:13 +0100
+Subject: [PATCH] arm64: dts: allwinner: cubie-a5e: enable eMMC
+
+The Cubie A5E can be populated with an eMMC connected to MMC2. Enable
+the controller with its eight data lines and hardware reset. CLDO3
+supplies the device at 3.3 V and CLDO1 supplies its I/O at 1.8 V.
+
+Link: https://dl.radxa.com/cubie/a5e/docs/hw/v1.2/radxa_cubie_a5e_schematic_v1.2_20250113.pdf
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+@@ -203,6 +203,15 @@
+ 	};
+ };
+ 
++&mmc2 {
++	bus-width = <8>;
++	cap-mmc-hw-reset;
++	non-removable;
++	vmmc-supply = <&reg_cldo3>;
++	vqmmc-supply = <&reg_cldo1>;
++	status = "okay";
++};
++
+ &ohci0 {
+ 	status = "okay";
+ };
