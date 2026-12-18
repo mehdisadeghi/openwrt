@@ -1,0 +1,257 @@
+From parity <parity@local> Mon Sep 17 00:00:00 2001
+From: parity <parity@local>
+Date: Thu, 17 Dec 2026 14:05:06 +0100
+Subject: [PATCH] clk: sunxi-ng: add Allwinner sun55i (A523) DDR clock provider
+
+Add a standalone platform driver for the DDR clock of the Allwinner
+A523 (sun55iw3). The clock is derived from PLL_DDR by a divider
+programmed by SCP firmware; the driver reads back the effective
+divider from the CCMU window and delegates rate changes to SCP via
+SMC. Bound to its own DT node (allwinner,clock_ddr).
+
+Signed-off-by: parity <parity@local>
+---
+diff --git a/drivers/clk/sunxi-ng/Kconfig b/drivers/clk/sunxi-ng/Kconfig
+--- a/drivers/clk/sunxi-ng/Kconfig
++++ b/drivers/clk/sunxi-ng/Kconfig
+@@ -136 +136,9 @@
+ endif
++config SUN55I_DDR_CCU
++	tristate "Allwinner sun55i (A523) DDR clock provider"
++	depends on ARCH_SUNXI || COMPILE_TEST
++	default n
++	help
++	  Say Y here to enable the DDR clock provider for the Allwinner
++	  A523 (sun55iw3).  The provider exposes the PLL_DDR-derived
++	  "sdram" clock whose divider is programmed by SCP firmware.
+diff --git a/drivers/clk/sunxi-ng/Makefile b/drivers/clk/sunxi-ng/Makefile
+--- a/drivers/clk/sunxi-ng/Makefile
++++ b/drivers/clk/sunxi-ng/Makefile
+@@ -81,3 +81,4 @@
+ sun9i-a80-ccu-y			+= ccu-sun9i-a80.o
+ sun9i-a80-de-ccu-y		+= ccu-sun9i-a80-de.o
+ sun9i-a80-usb-ccu-y		+= ccu-sun9i-a80-usb.o
++obj-$(CONFIG_SUN55I_DDR_CCU)		+= ccu-sun55i-ddr.o
+diff --git a/drivers/clk/sunxi-ng/ccu-sun55i-ddr.c b/drivers/clk/sunxi-ng/ccu-sun55i-ddr.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/clk/sunxi-ng/ccu-sun55i-ddr.c
+@@ -0,0 +1,216 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Allwinner sun55i (A523) DDR clock provider.
++ *
++ * Copyright (C) 2020-2023 Allwinner Technology, Inc.
++ *
++ * The DDR clock is derived from PLL_DDR by a divider whose value is
++ * programmed by the SCP (system control processor) firmware; the kernel
++ * only reads back the effective divider from the CCMU register window.
++ *
++ *PLL_DDR / (DIV + 1) = DDR_CLK;  DDR_PHY_CLK = DDR_CLK * 2;
++ * The frequency in the OPP table is DDR_PHY_CLK.
++ */
++
++#include <linux/clk-provider.h>
++#include <linux/clk.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/arm-smccc.h>
++#include <linux/platform_device.h>
++
++struct sun55i_ddrclk {
++	void __iomem		*ccmu_base;
++	unsigned int		dram_clk;
++	unsigned int		dram_div;
++	struct clk_hw		hw;
++	struct mutex		lock;
++};
++
++#define to_sun55i_ddrclk_hw(_hw)	container_of(_hw, struct sun55i_ddrclk, hw)
++
++/* CCMU register holding the effective DDR divider (sun55iw3). */
++#define SUN55I_DDR_DIV_REG_OFFSET	0x800
++#define SUN55I_DDR_DIV_SHIFT		0
++#define SUN55I_DDR_DIV_WIDTH		5
++
++/*
++ * Rate changes are delegated to the SCP firmware via an SMC call
++ * (vendor: invoke_scp_fn_smc(ARM_SVC_SUNXI_DDRFREQ, freq_id, 0, 0)).
++ * ARM64 function id: ARM_SVC_BASE (0xC0000000) + SUNXI_BASE (0x10) +
++ * 0x86, per the vendor sunxi-sip.h (SUNXI_DDRFREQ = SUNXI_BASE + 0x86).
++ */
++#define SUNXI_SIP_SMC_DDRFREQ		0xC0000096
++
++static int sun55i_ddr_set_smc(unsigned int freq_id)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_1_1_invoke(SUNXI_SIP_SMC_DDRFREQ, freq_id, 0, 0, 0, 0, 0, 0, &res);
++
++	return res.a0;
++}
++
++static unsigned long sun55i_ddr_clk_recalc_rate(struct clk_hw *hw,
++						unsigned long parent_rate)
++{
++	struct sun55i_ddrclk *ddrclk = to_sun55i_ddrclk_hw(hw);
++	unsigned int reg_val, div;
++
++	reg_val = readl_relaxed(ddrclk->ccmu_base + SUN55I_DDR_DIV_REG_OFFSET);
++	div = (reg_val >> SUN55I_DDR_DIV_SHIFT) &
++	      GENMASK(SUN55I_DDR_DIV_WIDTH - 1, 0);
++
++	return (parent_rate << 1) / (div + 1);
++}
++
++static long sun55i_ddr_clk_round_rate(struct clk_hw *hw,
++				      unsigned long target_rate,
++				      unsigned long *prate)
++{
++	struct sun55i_ddrclk *ddrclk = to_sun55i_ddrclk_hw(hw);
++	unsigned long rate = *prate << 1;
++	unsigned int i;
++
++	/* Candidate dividers: firmware table first, then 4..7. */
++	for (i = 24; i >= 0; i -= 8) {
++		unsigned int div = ((ddrclk->dram_div >> i) & 0x1f) + 1;
++
++		if (target_rate <= rate / div)
++			return rate / div;
++	}
++	if (ddrclk->dram_div & 0x1f)
++		return rate / ((ddrclk->dram_div & 0x1f) + 1);
++
++	for (i = 7; i >= 4; i--)
++		if (target_rate <= rate / i)
++			return rate / i;
++
++	return rate / 4;
++}
++
++static int sun55i_ddr_clk_set_rate(struct clk_hw *hw, unsigned long drate,
++				   unsigned long prate)
++{
++	struct sun55i_ddrclk *ddrclk = to_sun55i_ddrclk_hw(hw);
++	unsigned long rate = prate << 1;
++	unsigned int freq_id;
++
++	if (drate <= rate / ((((ddrclk->dram_div >> 24) & 0x1f) + 1)))
++		freq_id = 3;
++	else if (drate <= rate / ((((ddrclk->dram_div >> 16) & 0x1f) + 1)))
++		freq_id = 2;
++	else if (drate <= rate / ((((ddrclk->dram_div >> 8) & 0x1f) + 1)))
++		freq_id = 1;
++	else
++		freq_id = 0;
++
++	mutex_lock(&ddrclk->lock);
++	sun55i_ddr_set_smc(freq_id);
++	ddrclk->dram_clk = drate;
++	mutex_unlock(&ddrclk->lock);
++
++	return 0;
++}
++
++static const struct clk_ops sun55i_ddrclk_ops = {
++	.recalc_rate = sun55i_ddr_clk_recalc_rate,
++	.round_rate = sun55i_ddr_clk_round_rate,
++	.set_rate = sun55i_ddr_clk_set_rate,
++};
++
++static const struct of_device_id sun55i_ddrclk_of_match[] = {
++	{ .compatible = "allwinner,clock_ddr" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, sun55i_ddrclk_of_match);
++
++static int sun55i_ddrclk_probe(struct platform_device *pdev)
++{
++	struct device_node *np = pdev->dev.of_node;
++	struct device_node *dram_np;
++	struct sun55i_ddrclk *ddrclk;
++	struct clk_init_data init = { };
++	struct clk *clk;
++	struct clk *parent_clk;
++	const char *parent_name;
++	int ret;
++
++	ddrclk = devm_kzalloc(&pdev->dev, sizeof(*ddrclk), GFP_KERNEL);
++	if (!ddrclk)
++		return -ENOMEM;
++
++	mutex_init(&ddrclk->lock);
++
++	/*
++	 * The effective divider and current rate are published by firmware
++	 * in the root-level "dram" node (vendor DT: dram_para[24],
++	 * dram_para[00]).
++	 */
++	dram_np = of_find_node_by_path("/dram");
++	if (!dram_np)
++		return -ENODEV;
++
++	ret = of_property_read_u32(dram_np, "dram_para[24]", &ddrclk->dram_div);
++	if (ret)
++		ret = of_property_read_u32(dram_np, "dram_para24",
++					   &ddrclk->dram_div);
++	if (ret)
++		return ret;
++
++	ret = of_property_read_u32(dram_np, "dram_para[00]", &ddrclk->dram_clk);
++	if (ret)
++		ret = of_property_read_u32(dram_np, "dram_para00",
++					   &ddrclk->dram_clk);
++	if (ret)
++		return ret;
++
++	ddrclk->ccmu_base = of_iomap(np, 0);
++	if (!ddrclk->ccmu_base)
++		return -ENODEV;
++
++	parent_clk = devm_clk_get(&pdev->dev, "pll_ddr");
++	if (IS_ERR(parent_clk))
++		return dev_err_probe(&pdev->dev, PTR_ERR(parent_clk),
++				     "missing pll_ddr parent\n");
++
++	parent_name = __clk_get_name(parent_clk);
++	init.name = "sdram";
++	init.ops = &sun55i_ddrclk_ops;
++	init.parent_names = &parent_name;
++	init.num_parents = 1;
++	init.flags = CLK_SET_RATE_NO_REPARENT | CLK_GET_RATE_NOCACHE;
++	ddrclk->hw.init = &init;
++
++	clk = devm_clk_register(&pdev->dev, &ddrclk->hw);
++	if (IS_ERR(clk))
++		return dev_err_probe(&pdev->dev, PTR_ERR(clk),
++				     "clk register failed\n");
++
++	ret = of_clk_add_provider(np, of_clk_src_simple_get, clk);
++	if (ret)
++		dev_err_probe(&pdev->dev, ret, "clk provider failed\n");
++
++	return ret;
++}
++
++static void sun55i_ddrclk_remove(struct platform_device *pdev)
++{
++	of_clk_del_provider(pdev->dev.of_node);
++}
++
++static struct platform_driver sun55i_ddrclk_driver = {
++	.probe	= sun55i_ddrclk_probe,
++	.remove	= sun55i_ddrclk_remove,
++	.driver	= {
++		.name		= "sun55i-ddr-clock",
++		.of_match_table = sun55i_ddrclk_of_match,
++	},
++};
++module_platform_driver(sun55i_ddrclk_driver);
++
++MODULE_DESCRIPTION("Allwinner sun55i DDR clock provider");
++MODULE_LICENSE("GPL v2");
+\ No newline at end of file
+-- 

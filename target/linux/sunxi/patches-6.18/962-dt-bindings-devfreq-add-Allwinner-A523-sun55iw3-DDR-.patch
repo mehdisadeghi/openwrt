@@ -1,0 +1,110 @@
+From 9441f10889f514497ae5ce93501ce032e59bbdbd Mon Sep 17 00:00:00 2001
+From: G4 port <g4@parity.local>
+Date: Thu, 17 Dec 2026 14:05:06 +0100
+Subject: [PATCH 1/3] dt-bindings: devfreq: add Allwinner A523 (sun55iw3) DDR
+ devfreq binding
+
+Document the 'allwinner,sun55iw3-dmc' devfreq node used by the Allwinner
+A523 DDR memory controller frequency scaling driver.
+
+Signed-off-by: G4 port <g4@parity.local>
+---
+ .../devfreq/allwinner,sun55iw3-dmc.yaml       | 85 +++++++++++++++++++
+ 1 file changed, 85 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/devfreq/allwinner,sun55iw3-dmc.yaml
+
+diff --git a/Documentation/devicetree/bindings/devfreq/allwinner,sun55iw3-dmc.yaml b/Documentation/devicetree/bindings/devfreq/allwinner,sun55iw3-dmc.yaml
+new file mode 100644
+index 0000000..ef2768a
+--- /dev/null
++++ b/Documentation/devicetree/bindings/devfreq/allwinner,sun55iw3-dmc.yaml
+@@ -0,0 +1,85 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/devfreq/allwinner,sun55iw3-dmc.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Allwinner A523 (sun55iw3) DDR memory controller devfreq
++
++maintainers:
++  - Allwinner Technology <linux-sunxi@lists.linux.dev>
++
++description: |
++  Dynamic frequency scaling for the DDR memory controller of the
++  Allwinner A523 (sun55iw3) SoC.  The driver monitors DDR read/write
++  activity through the PMU hardware counter and scales the "dram"
++  clock between the operating points listed in the OPP table.
++
++properties:
++  compatible:
++    const: allwinner,sun55iw3-dmc
++
++  reg:
++    maxItems: 2
++
++  interrupts:
++    maxItems: 1
++
++  clocks:
++    maxItems: 2
++
++  clock-names:
++    items:
++      - const: dram
++      - const: bus
++
++  operating-points-v2: true
++
++  upthreshold:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description: |
++      Load percentage above which the frequency is raised.  Defaults
++      to 60 when absent.
++
++  downdifferential:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description: |
++      Hysteresis (in percent) used when lowering the frequency.
++      Defaults to 20 when absent.
++
++  normalvoltage:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description: Nominal OPP supply voltage in microvolts.
++
++  boostvoltage:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description: Boost OPP supply voltage in microvolts.
++
++  vddcore-supply:
++    description: Regulator supplying the DDR core.
++
++required:
++  - compatible
++  - reg
++  - interrupts
++  - clocks
++  - clock-names
++  - operating-points-v2
++
++additionalProperties: false
++
++examples:
++  - |
++    dmcfreq@3120000 {
++        compatible = "allwinner,sun55iw3-dmc", "syscon";
++        reg = <0x03120000 0x11000>, <0x02020000 0x4000>;
++        interrupts = <GIC_SPI 121 IRQ_TYPE_LEVEL_HIGH>;
++        clocks = <&ddr_clk>, <&ccu CLK_BUS_DDR>;
++        clock-names = "dram", "bus";
++        operating-points-v2 = <&dram_opp_table>;
++        upthreshold = <60>;
++        downdifferential = <20>;
++        normalvoltage = <900000>;
++        boostvoltage = <900000>;
++        vddcore-supply = <&reg_dcdc1>;
++    };
+\ No newline at end of file
+-- 
+2.56.1
+

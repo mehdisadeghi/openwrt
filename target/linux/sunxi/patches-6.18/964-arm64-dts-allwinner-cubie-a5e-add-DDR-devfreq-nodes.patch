@@ -1,0 +1,73 @@
+From 60631b44f52dd6104918403dc5c3e627128446c0 Mon Sep 17 00:00:00 2001
+From: G4 port <g4@parity.local>
+Date: Thu, 17 Dec 2026 14:05:06 +0100
+Subject: [PATCH 3/3] arm64: dts: allwinner: cubie-a5e: add DDR devfreq nodes
+
+Add the DDR clock source node (allwinner,clock_ddr), a single-OPP
+operating-points table and the 'allwinner,sun55iw3-dmc' devfreq node
+for the Radxa Cubie A5E.
+
+The 'allwinner,clock_ddr' clock provider driver (vendor ccu-ddr, an
+SCP-SSM based PLL divider) is a prerequisite and is tracked separately.
+
+Signed-off-by: G4 port <g4@parity.local>
+---
+ .../dts/allwinner/sun55i-a527-cubie-a5e.dts   | 35 +++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+index c5dc37b..41132eb 100644
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+@@ -747,6 +747,48 @@
+ 	usb_regulator_io = "nocare";
+ 	usb_wakeup_suspend = <1>;
+ 	wakeup-source;
+ 	status = "okay";
+ };
+ 
++
++/* DDR clock source and devfreq (see drivers/devfreq/sunxi-dmcfreq.c) */
++/ {
++dram: dram {
++	compatible = "allwinner,dram";
++	dram_para24 = <0x1f0b0503>;
++	dram_para00 = <0x4b0>;
++	dram_para30 = <0xc64>;
++};
++
++clk_ddr: clock_ddr {
++		compatible = "allwinner,clock_ddr";
++		reg = <0x0 0x02001000 0x0 0x1000>;
++		clocks = <&ccu CLK_PLL_DDR0>;
++		clock-names = "pll_ddr";
++		#clock-cells = <0>;
++	};
++
++	dram_opp_table: opp_table {
++		compatible = "operating-points-v2";
++
++		opp@150000000 {
++			opp-hz = /bits/ 64 <150000000>;
++			clock-latency-ns = <150000>;
++			opp-microvolt = <900000>;
++		};
++	};
++
++	dmcfreq: dmcfreq {
++		compatible = "allwinner,sun55iw3-dmc", "syscon";
++		reg = <0x0 0x03120000 0x0 0x11000>, <0x0 0x02020000 0x0 0x4000>;
++		interrupts = <GIC_SPI 121 IRQ_TYPE_LEVEL_HIGH>;
++		clocks = <&clk_ddr>, <&ccu CLK_AHB>;
++		clock-names = "dram", "bus";
++		operating-points-v2 = <&dram_opp_table>;
++		upthreshold = <60>;
++		downdifferential = <20>;
++		normalvoltage = <900000>;
++		boostvoltage = <900000>;
++		vddcore-supply = <&reg_dcdc1>;
++	};
++};
+-- 
+2.56.1
+
