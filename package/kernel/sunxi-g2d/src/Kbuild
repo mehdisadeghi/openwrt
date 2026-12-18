@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Kbuild for the out-of-tree Allwinner G2D (RCQ) driver.
+# Built as an external module: make -C $(LINUX_DIR) M=<this dir> modules
+
+obj-m := g2d_sunxi.o
+
+g2d_sunxi-y += g2d_rcq/g2d.o \
+	       g2d_rcq/g2d_top.o \
+	       g2d_rcq/g2d_debug.o \
+	       g2d_rcq/g2d_mixer.o \
+	       g2d_rcq/g2d_ovl_v.o \
+	       g2d_rcq/g2d_ovl_u.o \
+	       g2d_rcq/g2d_rcq.o \
+	       g2d_rcq/g2d_scal.o \
+	       g2d_rcq/g2d_wb.o \
+	       g2d_rcq/g2d_bld.o \
+	       g2d_rcq/g2d_rotate.o \
+	       g2d_buf_cache.o \
+	       syncfence.o
+
+ccflags-y += -I$(src)/compat -I$(src)/include -I$(src) -DDYNAMIC_DEBUG_MODULE
+ccflags-y += -DCONFIG_G2D_MIXER=1 -DCONFIG_G2D_ROTATE=1 -DCONFIG_G2D_SYNCFENCE=1 -DCONFIG_G2D_BUF_CACHED=1
+# 6.18 fortify-string hardening flags vendor memcpy patterns; not fatal here
+ccflags-y += -Wno-error=attribute-warning -Wno-missing-prototypes -Wno-missing-declarations

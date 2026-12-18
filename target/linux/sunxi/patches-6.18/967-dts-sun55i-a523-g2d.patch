@@ -1,0 +1,35 @@
+From: parity/g2d
+Subject: [PATCH] dts: sun55i-a523: add G2D 2D graphics accelerator node
+
+Add the G2D 2D engine node (reg 0x05440000, IRQ 143) used by the
+out-of-tree sunxi-g2d driver. Clock/reset IDs match the mainline
+sun55i-a523-ccu/r-ccu dt-bindings.
+
+Signed-off-by: parity/g2d <parity@localhost>
+---
+ arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi b/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
+@@ -209,7 +209,19 @@
+ 			resets = <&ccu RST_BUS_GPU>;
+ 			status = "disabled";
+ 		};
+ 
++		g2d: g2d@5440000 {
++			compatible = "allwinner,sunxi-g2d";
++			reg = <0x5440000 0x30000>;
++			interrupts = <GIC_SPI 143 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&ccu CLK_BUS_G2D>, <&ccu CLK_G2D>;
++			clock-names = "bus", "g2d";
++			resets = <&ccu RST_BUS_G2D>;
++			assigned-clocks = <&ccu CLK_G2D>;
++			assigned-clock-rates = <300000000>;
++			status = "disabled";
++		};
++
+ 		pio: pinctrl@2000000 {
+ 			compatible = "allwinner,sun55i-a523-pinctrl";
+ 			reg = <0x2000000 0x800>;
