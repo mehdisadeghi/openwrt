@@ -1,0 +1,21 @@
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Subject: [PATCH] PCI: sunxi: Advertise MSI-X support
+
+The host handles message data as an interrupt vector and allocates each
+MSI-X vector through its hierarchical interrupt domain. Advertise MSI-X
+support so pci_msi_domain_supports() does not reject these allocations.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+--- a/drivers/pci/pcie-sunxi/pcie-sunxi-rc.c
++++ b/drivers/pci/pcie-sunxi/pcie-sunxi-rc.c
+@@ -179,7 +179,8 @@ static const struct irq_domain_ops sunxi_msi_domain_ops = {
+ };
+ 
+ static struct msi_domain_info sunxi_msi_info = {
+-	.flags	= (MSI_FLAG_USE_DEF_DOM_OPS | MSI_FLAG_USE_DEF_CHIP_OPS | MSI_FLAG_MULTI_PCI_MSI),
++	.flags	= MSI_FLAG_USE_DEF_DOM_OPS | MSI_FLAG_USE_DEF_CHIP_OPS |
++		  MSI_FLAG_MULTI_PCI_MSI | MSI_FLAG_PCI_MSIX,
+ 	.chip	= &sunxi_msi_top_chip,
+ };
+ 
