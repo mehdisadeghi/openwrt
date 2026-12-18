@@ -5,8 +5,8 @@ Subject: [PATCH 5019/5039] Add wifi (mmc1) to Radxa Cubie A5E
 
 Signed-off-by: Juan Sanchez <juanesf91@gmail.com>
 ---
- .../dts/allwinner/sun55i-a527-cubie-a5e.dts   | 28 +++++++++++++++++++
- 1 file changed, 28 insertions(+)
+ .../dts/allwinner/sun55i-a527-cubie-a5e.dts   | 29 +++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
 
 --- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
 +++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
@@ -35,7 +35,7 @@ Signed-off-by: Juan Sanchez <juanesf91@gmail.com>
  	reg_vcc5v: vcc5v {
  		/* board wide 5V supply from the USB-C connector */
  		compatible = "regulator-fixed";
-@@ -174,6 +185,23 @@
+@@ -174,6 +185,24 @@
  	status = "okay";
  };
  
@@ -52,6 +52,7 @@ Signed-off-by: Juan Sanchez <juanesf91@gmail.com>
 +	status = "okay";
 +
 +	sdio_wifi: wifi@1 {
++		compatible = "aicsemi,aic8800d80-fmac";
 +		reg = <1>;
 +	};
 +};

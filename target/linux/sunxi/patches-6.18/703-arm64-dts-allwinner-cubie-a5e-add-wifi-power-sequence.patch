@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Juan Sanchez Fuentes <juanesf91@gmail.com>
+Date: Thu, 14 May 2026 21:10:49 -0400
+Subject: [PATCH] arm64: dts: allwinner: cubie-a5e: add Wi-Fi power sequencing
+
+Connect the SDIO host to the module's WL_REG_ON signal on PM1 and
+its 1.8 V I/O supply from BLDO1. Allow 200 ms after releasing reset
+before accessing the module.
+
+Link: https://github.com/imnotdev25/openwrt-radxa-cubie-a5e/blob/07a9d9a69f024a0761c179c4805b3f4417398cfc/target/linux/sunxi/patches-6.18/9022-Enable-wifi-on-Radxa-Cubie-A5E.patch
+Signed-off-by: Juan Sanchez Fuentes <juanesf91@gmail.com>
+[Mehdi: retain the existing SDIO node and clock limit.]
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+@@ -61,6 +61,12 @@
+ 		enable-active-high;
+ 	};
+ 
++	wifi_pwrseq: wifi-pwrseq {
++		compatible = "mmc-pwrseq-simple";
++		reset-gpios = <&r_pio 1 1 GPIO_ACTIVE_LOW>; /* PM1 */
++		post-power-on-delay-ms = <200>;
++	};
++
+ 	reg_vcc5v: vcc5v {
+ 		/* board wide 5V supply from the USB-C connector */
+ 		compatible = "regulator-fixed";
+@@ -228,7 +234,11 @@
+ 
+ &mmc1 {
+ 	bus-width = <4>;
++	mmc-pwrseq = <&wifi_pwrseq>;
+ 	vmmc-supply = <&reg_3v3_wifi>;
++	vqmmc-supply = <&reg_bldo1>;
+ 	non-removable;
++	cap-sdio-irq;
++	keep-power-in-suspend;
+ 	// todo: investigate why clock above 40MHz makes data errors
+ 	max-frequency = <35000000>;

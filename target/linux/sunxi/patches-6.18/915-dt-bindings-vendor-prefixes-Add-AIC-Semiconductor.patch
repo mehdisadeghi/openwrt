@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Yanli Yang" <yanli.yang@bedmex.com>
+Date: Thu, 24 Sep 2026 11:34:10 +0800
+Subject: [PATCH] dt-bindings: vendor-prefixes: Add AIC Semiconductor
+
+Add the vendor prefix for AIC Semiconductor (Shanghai) Co., Ltd.,
+used by the AIC8800D80 Bluetooth bindings.
+
+Signed-off-by: Zhirun Liu <zhirunliu@aicsemi.com>
+Signed-off-by: Dijia Xu <dijiaxu@aicsemi.com>
+Signed-off-by: Chunqiu Liu <chunqiuliu@aicsemi.com>
+Signed-off-by: Liheng Wei <liheng.wei@bedmex.com>
+Signed-off-by: Yanli Yang <yanli.yang@bedmex.com>
+---
+ Documentation/devicetree/bindings/vendor-prefixes.yaml | 2 ++
+ 1 file changed, 2 insertions(+)
+
+---
+diff --git a/Documentation/devicetree/bindings/vendor-prefixes.yaml b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+index ba2002969373..8d35a4b7d8ed 100644
+--- a/Documentation/devicetree/bindings/vendor-prefixes.yaml
++++ b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+@@ -76,6 +76,8 @@ patternProperties:
+     description: Aeroflex Gaisler AB
+   "^aesop,.*":
+     description: AESOP Embedded Forum
++  "^aic,.*":
++    description: AIC Semiconductor (Shanghai) Co., Ltd.
+   "^airoha,.*":
+     description: Airoha
+   "^al,.*":

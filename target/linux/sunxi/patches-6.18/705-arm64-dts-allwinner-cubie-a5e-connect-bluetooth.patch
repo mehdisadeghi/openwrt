@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Sat, 13 Dec 2026 12:10:00 +0100
+Subject: [PATCH] arm64: dts: allwinner: cubie-a5e: connect Bluetooth
+
+Describe the AIC8800D80 combo module's Bluetooth interface. The BT HCI
+transport is a serdev UART child node under uart1, linked to the Wi-Fi
+SDIO function via the aic,firmware-sdio phandle; the btaic driver loads
+the BT firmware over that SDIO function before registering the UART
+transport (H4 at 1500000 baud, hardware flow control).
+
+Note: btaic and the aic8800 Wi-Fi driver both bind SDIO function 1, so
+enabling both requires the vendor bsp firmware-loader model; this node
+makes Bluetooth available when btaic is selected.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+@@ -490,6 +490,13 @@
+ 	pinctrl-0 = <&uart1_pins>, <&uart1_rts_cts_pins>;
+ 	uart-has-rtscts;
+ 	status = "okay";
++
++	bluetooth {
++		compatible = "aic,aic8800d80-bt";
++		aic,firmware-sdio = <&sdio_wifi>;
++		reset-gpios = <&r_pio 1 2 GPIO_ACTIVE_LOW>; /* PM2 BT_RST */
++		wake-gpios = <&r_pio 1 3 GPIO_ACTIVE_HIGH>; /* PM3 BT_WAKE */
++	};
+ };
+ 
+ &usb_otg {

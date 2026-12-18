@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000005 Mon Sep 17 00:00:00 2000
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Tue, 16 Dec 2026 00:00:00 +0000
+Subject: [PATCH] mmc: sunxi: resume the host when the SDIO IRQ is enabled
+
+sunxi_mmc_enable_sdio_irq() took the runtime-PM reference with
+pm_runtime_get_noresume(), so when the host was already autosuspended
+the SDIO clock stayed gated while the SDIO interrupt was enabled and
+in-flight commands timed out with -110 on both SDIO functions. Use
+pm_runtime_get() so the reference also resumes the host. The Cubie A5E
+DTS side (cap-sdio-irq, keep-power-in-suspend) lands with the Wi-Fi
+power-sequence patch that owns the &mmc1 node.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+--- a/drivers/mmc/host/sunxi-mmc.c
++++ b/drivers/mmc/host/sunxi-mmc.c
+@@ -978,7 +978,7 @@ static void sunxi_mmc_enable_sdio_irq(struct mmc_host *mmc, int enable)
+ 	unsigned long flags;
+ 	u32 imask;
+ 
+ 	if (enable)
+-		pm_runtime_get_noresume(host->dev);
++		pm_runtime_get(host->dev);
+ 
+ 	spin_lock_irqsave(&host->lock, flags);
