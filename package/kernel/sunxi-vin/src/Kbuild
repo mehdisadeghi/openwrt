@@ -1,0 +1,40 @@
+# Allwinner A523 (sun55iw3) VIN/CSI/ISP driver — adapted from the
+# Allwinner vendor BSP tree (bsp/drivers/vin, kernel 6.6-a527).
+# Single-module build; SUN55IW3 object set per vendor Makefile.
+
+obj-m := sunxi-vin.o
+
+sunxi-vin-y := \
+	vin/vin.o \
+	vin/vin-video/vin_core.o \
+	vin/vin-video/vin_video.o \
+	vin/vin-video/dma140/dma140_reg.o \
+	vin/top_reg.o \
+	vin/vin-vipp/sunxi_scaler.o \
+	vin/vin-vipp/vipp200/vipp200_reg.o \
+	vin/vin-stat/vin_h3a.o \
+	vin/utility/bsp_common.o \
+	vin/utility/config.o \
+	vin/utility/vin_os.o \
+	vin/utility/vin_supply.o \
+	vin/vin-cci/csi_cci_reg.o \
+	vin/vin-cci/bsp_cci.o \
+	vin/vin-cci/cci_helper.o \
+	vin/vin-cci/sunxi_cci.o \
+	vin/vin-csi/sunxi_csi.o \
+	vin/vin-csi/parser_reg.o \
+	vin/vin-mipi/sunxi_mipi.o \
+	vin/vin-mipi/combo_csi/combo_csi_reg.o \
+	vin/vin-isp/sunxi_isp.o \
+	vin/vin-isp/isp600/isp600_reg_cfg.o \
+	vin/modules/sensor-list/sensor_list.o \
+	vin/modules/flash/flash.o \
+	vin/modules/sensor/sensor_helper.o \
+	vin/modules/sensor/sensor-compat-ioctl32.o \
+	vin/modules/sensor/gc2145.o \
+	vin/modules/sensor/ov5640.o \
+	vin/modules/sensor/imx219.o \
+	vin/modules/sensor/ov5648_mipi.o
+
+ccflags-y := -Wno-missing-prototypes -Wno-missing-declarations -Wno-empty-body -I$(src)/vin -I$(src)/bsp-include \
+	-DCONFIG_ARCH_SUN55IW3=1 -DDYNAMIC_DEBUG_MODULE
