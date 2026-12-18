@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Sat, 13 Dec 2026 12:00:00 +0100
+Subject: [PATCH] arm64: dts: allwinner: cubie-a5e: enable SPI-NOR boot flash
+
+The Radxa Cubie A5E has an on-board SPI-NOR boot flash connected to
+spi0 on the PC pins, used by the BootROM to load the bootloader.
+
+Enable spi0 and add a device node for the flash so it is available as
+an mtd device. The flash is powered from the 3V3 IO rail (cldo3).
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts | 15 ++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+@@ -320,6 +320,21 @@
+ 	vcc-pm-supply = <&reg_bldo2>;
+ };
+ 
++&spi0 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&spi0_pc_pins>, <&spi0_cs0_pc_pin>;
++	status = "okay";
++
++	flash@0 {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		compatible = "jedec,spi-nor";
++		reg = <0>;
++		spi-max-frequency = <50000000>;
++		vcc-supply = <&reg_cldo3>;
++	};
++};
++
+ &uart0 {
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&uart0_pb_pins>;
