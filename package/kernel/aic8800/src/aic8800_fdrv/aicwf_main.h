@@ -1,0 +1,22 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * Copyright (C) 2020 AIC semiconductor.
+ */
+
+#ifndef _AICWF_MAIN_H_
+#define _AICWF_MAIN_H_
+
+#include <linux/delay.h>
+
+#include "aicwf_defs.h"
+
+int aicwf_cfg80211_init(struct aicwf_plat *aicwf_plat, void **platform_data);
+void aicwf_cfg80211_deinit(struct aicwf_hw *aicwf_hw);
+int aicwf_ic_rf_init(struct aicwf_hw *aicwf_hw);
+int aicwf_ic_system_init(struct aicwf_hw *aicwf_hw);
+void aicwf_update_mesh_power_mode(struct aicwf_vif *vif);
+void aicwf_p2p_alive_timeout(struct timer_list *t);
+void apm_staloss_work_process(struct work_struct *work);
+void apm_probe_sta_work_process(struct work_struct *work);
+
+#endif /* _AICWF_MAIN_H_ */
