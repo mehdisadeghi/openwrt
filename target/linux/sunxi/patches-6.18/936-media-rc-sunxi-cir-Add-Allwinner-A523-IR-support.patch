@@ -1,0 +1,33 @@
+From: parity lane P0 <parity@localhost>
+Subject: [PATCH] media: rc: sunxi-cir: Add Allwinner A523 IR support
+
+The A523 (sun55iw3p1) has an IR receiver block at 0x02005000 with its
+own bus/module clocks (CLK_BUS_IR_RX / CLK_IR_RX) and reset
+(RST_BUS_IR_RX). It is register-compatible with the sun6i-a31 IR block,
+so reuse the a31 quirks.
+
+Signed-off-by: parity lane P0 <parity@localhost>
+---
+--- a/drivers/media/rc/sunxi-cir.c	2026-12-17 13:28:45.715899088 +0100
++++ b/drivers/media/rc/sunxi-cir.c	2026-12-17 13:28:45.747698935 +0100
+@@ -411,6 +411,10 @@
+ 		.compatible = "allwinner,sun6i-a31-ir",
+ 		.data = &sun6i_a31_ir_quirks,
+ 	},
++	{
++		.compatible = "allwinner,sun55i-a523-ir",
++		.data = &sun6i_a31_ir_quirks,
++	},
+ 	{}
+ };
+ MODULE_DEVICE_TABLE(of, sunxi_ir_match);
+--- a/Documentation/devicetree/bindings/media/allwinner,sun4i-a10-ir.yaml	2026-12-17 13:28:45.718463464 +0100
++++ b/Documentation/devicetree/bindings/media/allwinner,sun4i-a10-ir.yaml	2026-12-17 13:28:45.747784217 +0100
+@@ -21,6 +21,7 @@
+       - const: allwinner,sun6i-a31-ir
+       - items:
+           - enum:
++              - allwinner,sun55i-a523-ir
+               - allwinner,suniv-f1c100s-ir
+               - allwinner,sun8i-a83t-ir
+               - allwinner,sun8i-r40-ir
