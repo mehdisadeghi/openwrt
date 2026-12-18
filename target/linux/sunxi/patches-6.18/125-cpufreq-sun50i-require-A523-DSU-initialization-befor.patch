@@ -1,0 +1,131 @@
+From 1a9c6b58781c0f83c65c6c7b7fed642a6767c23e Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 16:57:11 +0100
+Subject: [PATCH 11/13] cpufreq: sun50i: require A523 DSU initialization before
+ CPU DVFS
+
+Use the shared cache node to establish a managed dependency on the DSU
+controller before creating cpufreq-dt. Probe defers until the supplier
+has completed initialization. Adding the link before checking supplier
+state prevents supplier removal from racing the remaining consumer probe.
+
+On supplier removal the driver core unbinds this consumer first, which
+unregisters cpufreq-dt before the DSU clock lock and voltage guard can be
+released.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ drivers/cpufreq/sun50i-cpufreq-nvmem.c | 46 ++++++++++++++++++++++++--
+ 1 file changed, 44 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/cpufreq/sun50i-cpufreq-nvmem.c b/drivers/cpufreq/sun50i-cpufreq-nvmem.c
+index 5644c67..9beaf33 100644
+--- a/drivers/cpufreq/sun50i-cpufreq-nvmem.c
++++ b/drivers/cpufreq/sun50i-cpufreq-nvmem.c
+@@ -15,6 +15,7 @@
+ #include <linux/module.h>
+ #include <linux/nvmem-consumer.h>
+ #include <linux/of.h>
++#include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_opp.h>
+ #include <linux/slab.h>
+@@ -29,6 +30,7 @@ static struct platform_device *cpufreq_dt_pdev, *sun50i_cpufreq_pdev;
+ 
+ struct sunxi_cpufreq_data {
+ 	int (*efuse_xlate)(u32 speedbin);
++	bool has_dsu;
+ };
+ 
+ static int sun50i_h6_efuse_xlate(u32 speedbin)
+@@ -170,6 +172,7 @@ static struct sunxi_cpufreq_data sun50i_h616_cpufreq_data = {
+ 
+ static struct sunxi_cpufreq_data sun55i_a523_cpufreq_data = {
+ 	.efuse_xlate = sun55i_a523_efuse_xlate,
++	.has_dsu = true,
+ };
+ 
+ static const struct of_device_id cpu_opp_match_list[] = {
+@@ -221,13 +224,40 @@ static bool dt_has_supported_hw(void)
+ 	return has_opp_supported_hw;
+ }
+ 
++static int sun55i_a523_cpufreq_link_dsu(struct device *dev,
++					struct device *cpu_dev)
++{
++	struct device_node *np __free(device_node) =
++		of_parse_phandle(cpu_dev->of_node, "next-level-cache", 0);
++	struct platform_device *dsu;
++	struct device_link *link;
++	int ret = 0;
++
++	if (!np || !of_device_is_compatible(np, "allwinner,sun55i-a523-dsu"))
++		return dev_err_probe(dev, -EINVAL, "Missing DSU cache node\n");
++
++	dsu = of_find_device_by_node(np);
++	if (!dsu)
++		return -EPROBE_DEFER;
++
++	link = device_link_add(dev, &dsu->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
++	if (!link)
++		ret = -EINVAL;
++	else if (READ_ONCE(dsu->dev.links.status) != DL_DEV_DRIVER_BOUND)
++		ret = -EPROBE_DEFER;
++
++	put_device(&dsu->dev);
++	return ret;
++}
++
+ /**
+  * sun50i_cpufreq_get_efuse() - Determine speed grade from efuse value
++ * @dev: CPU frequency controller device
+  *
+  * Returns non-negative speed bin index on success, a negative error
+  * value otherwise.
+  */
+-static int sun50i_cpufreq_get_efuse(void)
++static int sun50i_cpufreq_get_efuse(struct device *dev)
+ {
+ 	const struct sunxi_cpufreq_data *opp_data;
+ 	struct nvmem_cell *speedbin_nvmem;
+@@ -253,6 +283,12 @@ static int sun50i_cpufreq_get_efuse(void)
+ 
+ 	opp_data = match->data;
+ 
++	if (opp_data->has_dsu) {
++		ret = sun55i_a523_cpufreq_link_dsu(dev, cpu_dev);
++		if (ret)
++			return ret;
++	}
++
+ 	speedbin_nvmem = of_nvmem_cell_get(np, NULL);
+ 	if (IS_ERR(speedbin_nvmem))
+ 		return dev_err_probe(cpu_dev, PTR_ERR(speedbin_nvmem),
+@@ -263,12 +299,18 @@ static int sun50i_cpufreq_get_efuse(void)
+ 	if (IS_ERR(speedbin_ptr))
+ 		return PTR_ERR(speedbin_ptr);
+ 
++	if (opp_data->has_dsu && len != sizeof(speedbin)) {
++		ret = -EINVAL;
++		goto free_speedbin;
++	}
++
+ 	if (len <= 4)
+ 		memcpy(&speedbin, speedbin_ptr, len);
+ 	speedbin = le32_to_cpu(speedbin);
+ 
+ 	ret = opp_data->efuse_xlate(speedbin);
+ 
++free_speedbin:
+ 	kfree(speedbin_ptr);
+ 
+ 	return ret;
+@@ -288,7 +330,7 @@ static int sun50i_cpufreq_nvmem_probe(struct platform_device *pdev)
+ 	if (!opp_tokens)
+ 		return -ENOMEM;
+ 
+-	speed = sun50i_cpufreq_get_efuse();
++	speed = sun50i_cpufreq_get_efuse(&pdev->dev);
+ 	if (speed < 0) {
+ 		kfree(opp_tokens);
+ 		return speed;

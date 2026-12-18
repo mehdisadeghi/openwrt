@@ -1,0 +1,26 @@
+From b3e591d6d2ce2002c4bc234558548f454a5f7894 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 16:57:11 +0100
+Subject: [PATCH 06/13] dt-bindings: opp: allwinner: describe A523 CPU
+ operating points
+
+The A523 CPU clusters use the same efuse-selected frequency and voltage
+properties as the existing Allwinner OPP binding.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ .../bindings/opp/allwinner,sun50i-h6-operating-points.yaml       | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Documentation/devicetree/bindings/opp/allwinner,sun50i-h6-operating-points.yaml b/Documentation/devicetree/bindings/opp/allwinner,sun50i-h6-operating-points.yaml
+index 75ab552..4076db3 100644
+--- a/Documentation/devicetree/bindings/opp/allwinner,sun50i-h6-operating-points.yaml
++++ b/Documentation/devicetree/bindings/opp/allwinner,sun50i-h6-operating-points.yaml
+@@ -25,6 +25,7 @@ properties:
+       - allwinner,sun50i-a100-operating-points
+       - allwinner,sun50i-h6-operating-points
+       - allwinner,sun50i-h616-operating-points
++      - allwinner,sun55i-a523-operating-points
+ 
+   nvmem-cells:
+     description: |

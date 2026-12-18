@@ -1,0 +1,265 @@
+From a29911d904bb8fd6fe7e97f736c2adc5f06b7b1d Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 16:57:11 +0100
+Subject: [PATCH 08/13] arm64: dts: allwinner: a523: add speed-bin CPU
+ operating points
+
+Describe both cluster OPP tables and the SID speed-grade cell. Preserve
+the frequencies and voltages in the BSP's VF tables while expressing
+unsupported frequencies with opp-supported-hw instead of zero voltages.
+The legacy vf0000 table is not selected by the BSP's efuse decoder.
+
+Source: Radxa Allwinner BSP V0.71 tables used by the Cubie A5E board:
+Link: https://github.com/radxa/allwinner-bsp/blob/2045a3ca2a01f088c0314dc924bda59d154e363e/configs/linux-5.15/sun55iw3p1.dtsi
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ .../dts/allwinner/sun55i-a523-cpu-opp.dtsi    | 223 ++++++++++++++++++
+ .../arm64/boot/dts/allwinner/sun55i-a523.dtsi |   4 +
+ 2 files changed, 227 insertions(+)
+ create mode 100644 arch/arm64/boot/dts/allwinner/sun55i-a523-cpu-opp.dtsi
+
+diff --git a/arch/arm64/boot/dts/allwinner/sun55i-a523-cpu-opp.dtsi b/arch/arm64/boot/dts/allwinner/sun55i-a523-cpu-opp.dtsi
+new file mode 100644
+index 0000000..346cb21
+--- /dev/null
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a523-cpu-opp.dtsi
+@@ -0,0 +1,223 @@
++// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
++
++/ {
++	cpu_l_opp_table: opp-table-cpu0 {
++		compatible = "allwinner,sun55i-a523-operating-points";
++		nvmem-cells = <&cpu_speed_grade>;
++		opp-shared;
++
++		opp-408000000 {
++			opp-hz = /bits/ 64 <408000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x7f>;
++			opp-microvolt = <900000>;
++		};
++
++		opp-672000000 {
++			opp-hz = /bits/ 64 <672000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x7f>;
++			opp-microvolt = <900000>;
++		};
++
++		opp-792000000 {
++			opp-hz = /bits/ 64 <792000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x7f>;
++			opp-microvolt = <900000>;
++		};
++
++		opp-936000000 {
++			opp-hz = /bits/ 64 <936000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x7f>;
++			opp-microvolt-speed0 = <920000>;
++			opp-microvolt-speed1 = <920000>;
++			opp-microvolt-speed2 = <900000>;
++			opp-microvolt-speed3 = <900000>;
++			opp-microvolt-speed4 = <900000>;
++			opp-microvolt-speed5 = <900000>;
++			opp-microvolt-speed6 = <900000>;
++		};
++
++		opp-1008000000 {
++			opp-hz = /bits/ 64 <1008000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x6f>;
++			opp-microvolt-speed0 = <960000>;
++			opp-microvolt-speed1 = <960000>;
++			opp-microvolt-speed2 = <920000>;
++			opp-microvolt-speed3 = <920000>;
++			opp-microvolt-speed5 = <920000>;
++			opp-microvolt-speed6 = <920000>;
++		};
++
++		opp-1032000000 {
++			opp-hz = /bits/ 64 <1032000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x10>;
++			opp-microvolt = <920000>;
++		};
++
++		opp-1104000000 {
++			opp-hz = /bits/ 64 <1104000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x25>;
++			opp-microvolt-speed0 = <1000000>;
++			opp-microvolt-speed2 = <960000>;
++			opp-microvolt-speed5 = <960000>;
++		};
++
++		opp-1128000000 {
++			opp-hz = /bits/ 64 <1128000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x10>;
++			opp-microvolt = <960000>;
++		};
++
++		opp-1224000000 {
++			opp-hz = /bits/ 64 <1224000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x35>;
++			opp-microvolt-speed0 = <1050000>;
++			opp-microvolt-speed2 = <1000000>;
++			opp-microvolt-speed4 = <1000000>;
++			opp-microvolt-speed5 = <1000000>;
++		};
++
++		opp-1320000000 {
++			opp-hz = /bits/ 64 <1320000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x35>;
++			opp-microvolt-speed0 = <1120000>;
++			opp-microvolt-speed2 = <1050000>;
++			opp-microvolt-speed4 = <1050000>;
++			opp-microvolt-speed5 = <1050000>;
++		};
++
++		opp-1416000000 {
++			opp-hz = /bits/ 64 <1416000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x35>;
++			opp-microvolt-speed0 = <1150000>;
++			opp-microvolt-speed2 = <1100000>;
++			opp-microvolt-speed4 = <1100000>;
++			opp-microvolt-speed5 = <1100000>;
++		};
++	};
++
++	cpu_b_opp_table: opp-table-cpu1 {
++		compatible = "allwinner,sun55i-a523-operating-points";
++		nvmem-cells = <&cpu_speed_grade>;
++		opp-shared;
++
++		opp-408000000 {
++			opp-hz = /bits/ 64 <408000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x7f>;
++			opp-microvolt = <900000>;
++		};
++
++		opp-672000000 {
++			opp-hz = /bits/ 64 <672000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x7f>;
++			opp-microvolt = <900000>;
++		};
++
++		opp-840000000 {
++			opp-hz = /bits/ 64 <840000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x7f>;
++			opp-microvolt = <900000>;
++		};
++
++		opp-1008000000 {
++			opp-hz = /bits/ 64 <1008000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x7f>;
++			opp-microvolt = <900000>;
++		};
++
++		opp-1200000000 {
++			opp-hz = /bits/ 64 <1200000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x7f>;
++			opp-microvolt = <920000>;
++		};
++
++		opp-1344000000 {
++			opp-hz = /bits/ 64 <1344000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x7f>;
++			opp-microvolt = <960000>;
++		};
++
++		opp-1488000000 {
++			opp-hz = /bits/ 64 <1488000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x7f>;
++			opp-microvolt = <1000000>;
++		};
++
++		opp-1584000000 {
++			opp-hz = /bits/ 64 <1584000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x7f>;
++			opp-microvolt = <1050000>;
++		};
++
++		opp-1680000000 {
++			opp-hz = /bits/ 64 <1680000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x1f>;
++			opp-microvolt = <1100000>;
++		};
++
++		opp-1800000000 {
++			opp-hz = /bits/ 64 <1800000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x1f>;
++			opp-microvolt = <1150000>;
++		};
++
++		opp-1992000000 {
++			opp-hz = /bits/ 64 <1992000000>;
++			clock-latency-ns = <244144>;
++			opp-supported-hw = <0x10>;
++			opp-microvolt = <1220000>;
++		};
++	};
++};
++
++&cpu0 {
++	operating-points-v2 = <&cpu_l_opp_table>;
++};
++
++&cpu1 {
++	operating-points-v2 = <&cpu_l_opp_table>;
++};
++
++&cpu2 {
++	operating-points-v2 = <&cpu_l_opp_table>;
++};
++
++&cpu3 {
++	operating-points-v2 = <&cpu_l_opp_table>;
++};
++
++&cpu4 {
++	operating-points-v2 = <&cpu_b_opp_table>;
++};
++
++&cpu5 {
++	operating-points-v2 = <&cpu_b_opp_table>;
++};
++
++&cpu6 {
++	operating-points-v2 = <&cpu_b_opp_table>;
++};
++
++&cpu7 {
++	operating-points-v2 = <&cpu_b_opp_table>;
++};
+diff --git a/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi b/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
+index e7a203b..0b55d72 100644
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
+@@ -636,6 +636,10 @@
+ 			ths_calibration1: ths-calibration1@44 {
+ 				reg = <0x44 0x8>;
+ 			};
++
++			cpu_speed_grade: speed-grade@48 {
++				reg = <0x48 0x4>;
++			};
+ 		};
+ 
+ 		gic: interrupt-controller@3400000 {

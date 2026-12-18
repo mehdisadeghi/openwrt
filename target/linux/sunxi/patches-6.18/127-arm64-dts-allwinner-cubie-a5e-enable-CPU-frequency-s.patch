@@ -1,0 +1,52 @@
+From f0e680ad4432f1cf2527df11adba17fdd8048a5b Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 16:57:11 +0100
+Subject: [PATCH 13/13] arm64: dts: allwinner: cubie-a5e: enable CPU frequency
+ scaling
+
+Connect each CPU cluster to its regulator, enable the DSU controller on
+the shared first-cluster rail and include the characterized OPP tables.
+CPU DVFS waits for DSU initialization, and the existing thermal maps
+can then throttle both CPU policies. Board regulator limits exclude
+OPPs requiring voltages above those limits.
+
+Board supply wiring:
+Link: https://github.com/radxa/allwinner-device/blob/a23224f1c1764049508bf13ea0dba50d6d9c4424/configs/cubie_a5e/linux-5.15/board.dts
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ .../boot/dts/allwinner/sun55i-a527-cubie-a5e.dts   | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+index 281f9b7..8b01810 100644
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+@@ -4,6 +4,7 @@
+ /dts-v1/;
+ 
+ #include "sun55i-a523.dtsi"
++#include "sun55i-a523-cpu-opp.dtsi"
+ 
+ #include <dt-bindings/gpio/gpio.h>
+ #include <dt-bindings/leds/common.h>
+@@ -160,6 +161,19 @@
+ 	};
+ };
+ 
++&cpu0 {
++	cpu-supply = <&reg_dcdc1>;
++};
++
++&cpu4 {
++	cpu-supply = <&reg_dcdc1_323>;
++};
++
++&dsu {
++	dsu-supply = <&reg_dcdc1>;
++	status = "okay";
++};
++
+ &ehci0 {
+ 	status = "okay";
+ };
