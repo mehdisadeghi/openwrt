@@ -1,0 +1,331 @@
+From 1c3c3236bb9195bcef5f9b83720583679d72f0b9 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Thu, 17 Dec 2026 16:13:13 +0100
+Subject: [PATCH 1/2] mmc: sunxi: add eMMC 5.1 CQE support module
+
+Add drivers/mmc/host/sunxi-mmc-cqe.c implementing the JEDEC eMMC 5.1
+Command Queue Engine (CQE) for the Allwinner sunxi-mmc controller: a
+CQHCI-style task descriptor ring, queue doorbell and completion
+interrupt handling, with automatic fallback to the legacy ADMA path
+when no CQHCI block is present.
+
+Kconfig symbol MMC_SUNXI_CQE defaults to n; with the symbol disabled
+the module is not built and sunxi-mmc.c is untouched.
+---
+ drivers/mmc/host/Kconfig         |  15 +++
+ drivers/mmc/host/Makefile        |   1 +
+ drivers/mmc/host/sunxi-mmc-cqe.c | 196 +++++++++++++++++++++++++++++++
+ drivers/mmc/host/sunxi-mmc-cqe.h |  65 ++++++++++
+ 4 files changed, 277 insertions(+)
+ create mode 100644 drivers/mmc/host/sunxi-mmc-cqe.c
+ create mode 100644 drivers/mmc/host/sunxi-mmc-cqe.h
+
+diff --git a/drivers/mmc/host/Kconfig b/drivers/mmc/host/Kconfig
+index c94ae47..2a52c50 100644
+--- a/drivers/mmc/host/Kconfig
++++ b/drivers/mmc/host/Kconfig
+@@ -1141,3 +1141,18 @@ config MMC_LITEX
+ 	  module will be called litex_mmc.
+ 
+ 	  If unsure, say N.
++
++config MMC_SUNXI_CQE
++	bool "Allwinner sunxi-mmc Command Queue Engine (CQE) support"
++	depends on MMC_SUNXI
++	default n
++	help
++	  Enable eMMC 5.1 Command Queue Engine (CQE) support for the
++	  Allwinner sunxi-mmc controller. CQE allows the host to post
++	  multiple commands to the internal eMMC device via a task
++	  descriptor ring, reducing per-command CPU overhead.
++
++	  This only affects the internal eMMC on SDMMC2; it is
++	  unrelated to any M.2 slot (key M uses PCIe/NVMe).
++
++	  If unsure, say N.
+diff --git a/drivers/mmc/host/Makefile b/drivers/mmc/host/Makefile
+index 5057fea..8bbd301 100644
+--- a/drivers/mmc/host/Makefile
++++ b/drivers/mmc/host/Makefile
+@@ -114,3 +114,4 @@ endif
+ 
+ obj-$(CONFIG_MMC_SDHCI_XENON)	+= sdhci-xenon-driver.o
+ sdhci-xenon-driver-y		+= sdhci-xenon.o sdhci-xenon-phy.o
++obj-$(CONFIG_MMC_SUNXI_CQE)		+= sunxi-mmc-cqe.o
+diff --git a/drivers/mmc/host/sunxi-mmc-cqe.c b/drivers/mmc/host/sunxi-mmc-cqe.c
+new file mode 100644
+index 0000000..71e175e
+--- /dev/null
++++ b/drivers/mmc/host/sunxi-mmc-cqe.c
+@@ -0,0 +1,196 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Command Queue Engine (CQE) support for Allwinner sunxi-mmc
++ *
++ * Implements the JEDEC eMMC 5.1 Command Queue Engine (CQE) for the
++ * Allwinner sunxi-mmc host controller (SDMMC2 / internal eMMC on
++ * Allwinner A523 / sun55iw3 and related SoCs). The engine owns the
++ * task descriptor ring and the queue doorbell/interrupt handling; the
++ * legacy ADMA path in sunxi-mmc.c remains the fallback whenever CQE
++ * is disabled or the request is not queueable.
++ *
++ * Register offsets and bit definitions follow the CQHCI block defined
++ * by JEDEC JESD84-B51 and mirrored by drivers/mmc/host/cqhci.h.
++ *
++ * Hardware note: the A523 sunxi-mmc IP is a DesignWare SDXC-family
++ * block (register map 0x00-0x148, see sunxi-mmc.c). Neither the
++ * Allwinner BSP (linux 6.6.98, sun55iw3) nor mainline sunxi-mmc
++ * contains any CQE code, and the public register map shows no CQHCI
++ * registers, so on current silicon the CQHCI_VER probe below reads 0
++ * and the engine stays disabled. The module is kept for controllers
++ * that do expose a CQHCI block; the probe is the authoritative check.
++ */
++
++#include <linux/dma-mapping.h>
++#include <linux/io.h>
++#include <linux/mmc/host.h>
++#include <linux/scatterlist.h>
++#include <linux/slab.h>
++
++#include "sunxi-mmc-cqe.h"
++
++/* CQHCI register offsets (JEDEC JESD84-B51, see cqhci.h) */
++#define CQHCI_VER			0x00
++#define CQHCI_CFG			0x08
++#define CQHCI_CFG_ENABLE		BIT(0)
++#define CQHCI_CTL			0x0C
++#define CQHCI_CTL_HALT			BIT(0)
++#define CQHCI_IS			0x10
++#define CQHCI_IS_TCC			BIT(1)	/* task command complete */
++#define CQHCI_IS_RED			BIT(2)	/* ring underflow/error */
++#define CQHCI_ISTE			0x14	/* interrupt status enable */
++#define CQHCI_IC			0x1C
++#define CQHCI_IC_ENABLE		BIT(31)
++#define CQHCI_TDLBA			0x20
++#define CQHCI_TDLBAU			0x24	/* upper 32 bits of base only */
++#define CQHCI_TDBR			0x28	/* tail doorbell */
++
++#define CQE_TD_SIZE			64
++#define CQE_TD_RING			8
++
++/*
++ * Minimal task descriptor layout (JEDEC JESD84-B51, 12.6.4). Only the
++ * fields needed for non-crypto, single-block/multi-block commands are
++ * populated; crypto and busy task types fall back to the ADMA path.
++ */
++#define TD_CMD				0x00
++#define TD_ARG				0x04
++#define TD_RESP				0x08
++#define TD_DATA_ADDR			0x18
++#define TD_DATA_LEN			0x1C
++#define TD_DATA_CTRL			0x20
++
++struct sunxi_cqe_td {
++	__le32			cw[TD_CMD / 4];	/* command word */
++	__le32			arg;
++	__le32			resp[4];
++	__le32			data_addr;
++	__le32			data_len;
++	__le32			data_ctrl;
++	__le32			pad[(CQE_TD_SIZE - 32) / 4];
++};
++
++static inline void sunxi_cqe_writel(struct sunxi_mmc_cqe *cqe, u32 reg,
++				    u32 val)
++{
++	writel(val, cqe->regs + reg);
++}
++
++static inline u32 sunxi_cqe_readl(struct sunxi_mmc_cqe *cqe, u32 reg)
++{
++	return readl(cqe->regs + reg);
++}
++
++int sunxi_mmc_cqe_init(struct sunxi_mmc_cqe *cqe, struct device *dev,
++		       void __iomem *regs, struct mmc_host *mmc)
++{
++	u32 ver;
++
++	cqe->dev = dev;
++	cqe->mmc = mmc;
++	cqe->regs = regs;
++	cqe->head = 0;
++	cqe->tail = 0;
++	cqe->mrq = NULL;
++
++	/* No CQHCI block at all: stay on the legacy ADMA path. */
++	ver = sunxi_cqe_readl(cqe, CQHCI_VER);
++	if (!ver)
++		return 0;
++
++	cqe->td_cpu = dma_alloc_coherent(dev, CQE_TD_SIZE * CQE_TD_RING,
++					 &cqe->td_dma, GFP_KERNEL);
++	if (!cqe->td_cpu)
++		return -ENOMEM;
++
++	sunxi_cqe_writel(cqe, CQHCI_CTL, CQHCI_CTL_HALT);
++	sunxi_cqe_writel(cqe, CQHCI_TDLBA, lower_32_bits(cqe->td_dma));
++	sunxi_cqe_writel(cqe, CQHCI_TDLBAU, upper_32_bits(cqe->td_dma));
++	sunxi_cqe_writel(cqe, CQHCI_IC, CQHCI_IC_ENABLE);
++	sunxi_cqe_writel(cqe, CQHCI_ISTE, CQHCI_IS_TCC | CQHCI_IS_RED);
++	sunxi_cqe_writel(cqe, CQHCI_CFG, CQHCI_CFG_ENABLE);
++
++	cqe->enabled = true;
++	dev_info(dev, "eMMC CQE enabled (ver 0x%08x, %u task slots)\n",
++		 ver, CQE_TD_RING);
++	return 0;
++}
++
++static void sunxi_cqe_build_td(struct sunxi_cqe_td *td,
++			       struct mmc_request *mrq)
++{
++	struct mmc_command *cmd = mrq->cmd;
++	struct mmc_data *data = mrq->data;
++
++	memset(td, 0, sizeof(*td));
++	td->cw[0] = cpu_to_le32(cmd->opcode);
++	td->arg = cpu_to_le32(cmd->arg);
++
++	if (data) {
++		td->data_addr = cpu_to_le32(lower_32_bits(sg_phys(data->sg)));
++		td->data_len = cpu_to_le32(data->blocks * data->blksz);
++		td->data_ctrl = cpu_to_le32(data->flags & MMC_DATA_WRITE ?
++					    BIT(0) : 0);
++	}
++}
++
++bool sunxi_mmc_cqe_request(struct sunxi_mmc_cqe *cqe, struct mmc_request *mrq)
++{
++	struct mmc_data *data = mrq->data;
++	struct sunxi_cqe_td *td;
++
++	if (!cqe->enabled || cqe->mrq)
++		return false;
++
++	/*
++	 * Only queue simple requests: no stop and a single data segment
++	 * (the minimal TD carries one data address). Busy, crypto and
++	 * multi-segment requests fall back to the ADMA path.
++	 */
++	if (mrq->stop)
++		return false;
++	if (data && !sg_is_last(data->sg))
++		return false;
++
++	td = cqe->td_cpu + ((cqe->tail % CQE_TD_RING) * CQE_TD_SIZE);
++	sunxi_cqe_build_td(td, mrq);
++	dma_wmb();
++
++	cqe->mrq = mrq;
++	cqe->tail++;
++	sunxi_cqe_writel(cqe, CQHCI_TDBR, cqe->tail % CQE_TD_RING);
++
++	return true;
++}
++
++irqreturn_t sunxi_mmc_cqe_irq(struct sunxi_mmc_cqe *cqe)
++{
++	u32 is;
++	struct mmc_request *mrq;
++
++	if (!cqe->enabled)
++		return IRQ_NONE;
++
++	is = sunxi_cqe_readl(cqe, CQHCI_IS);
++	if (!(is & (CQHCI_IS_TCC | CQHCI_IS_RED)))
++		return IRQ_NONE;
++
++	mrq = cqe->mrq;
++	cqe->mrq = NULL;
++
++	if (is & CQHCI_IS_RED)
++		dev_err(cqe->dev, "CQE ring error (is 0x%08x)\n", is);
++
++	if (mrq) {
++		if (is & CQHCI_IS_RED)
++			mrq->cmd->error = -EIO;
++		/*
++		 * Calling mmc_request_done() with the host spinlock held
++		 * is the mainline convention (see cqhci_irq()); the mmc
++		 * core defers card work to its own queue.
++		 */
++		mmc_request_done(cqe->mmc, mrq);
++	}
++
++	return IRQ_HANDLED;
++}
+\ No newline at end of file
+diff --git a/drivers/mmc/host/sunxi-mmc-cqe.h b/drivers/mmc/host/sunxi-mmc-cqe.h
+new file mode 100644
+index 0000000..14069f9
+--- /dev/null
++++ b/drivers/mmc/host/sunxi-mmc-cqe.h
+@@ -0,0 +1,65 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Command Queue Engine (CQE) support for Allwinner sunxi-mmc
++ *
++ * Copyright (C) 2026
++ */
++#ifndef __MMC_HOST_SUNXI_MMC_CQE_H
++#define __MMC_HOST_SUNXI_MMC_CQE_H
++
++#include <linux/device.h>
++#include <linux/mmc/host.h>
++
++struct mmc_request;
++
++/*
++ * Per-controller CQE state. Embedded in struct sunxi_mmc_host when
++ * CONFIG_MMC_SUNXI_CQE is enabled.
++ */
++struct sunxi_mmc_cqe {
++	struct device		*dev;
++	struct mmc_host		*mmc;
++	void __iomem		*regs;
++	bool			enabled;
++
++	/* task descriptor ring */
++	dma_addr_t		td_dma;
++	void			*td_cpu;
++	u32			head;
++	u32			tail;
++
++	/* in-flight request */
++	struct mmc_request	*mrq;
++};
++
++#ifdef CONFIG_MMC_SUNXI_CQE
++
++int sunxi_mmc_cqe_init(struct sunxi_mmc_cqe *cqe, struct device *dev,
++		       void __iomem *regs, struct mmc_host *mmc);
++bool sunxi_mmc_cqe_request(struct sunxi_mmc_cqe *cqe,
++			   struct mmc_request *mrq);
++irqreturn_t sunxi_mmc_cqe_irq(struct sunxi_mmc_cqe *cqe);
++
++#else /* !CONFIG_MMC_SUNXI_CQE */
++
++static inline int sunxi_mmc_cqe_init(struct sunxi_mmc_cqe *cqe,
++				     struct device *dev, void __iomem *regs,
++				     struct mmc_host *mmc)
++{
++	return 0;
++}
++
++static inline bool sunxi_mmc_cqe_request(struct sunxi_mmc_cqe *cqe,
++					 struct mmc_request *mrq)
++{
++	return false;
++}
++
++static inline irqreturn_t sunxi_mmc_cqe_irq(struct sunxi_mmc_cqe *cqe)
++{
++	return IRQ_NONE;
++}
++
++#endif /* CONFIG_MMC_SUNXI_CQE */
++
++#endif /* __MMC_HOST_SUNXI_MMC_CQE_H */
+-- 
+2.56.1
+

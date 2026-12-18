@@ -1,0 +1,86 @@
+From 1f86e5f8b9d6f5b24da8168418a09f85ff6b0f9a Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Thu, 17 Dec 2026 16:13:13 +0100
+Subject: [PATCH 2/2] mmc: sunxi: hook CQE into probe, request and interrupt
+ paths
+
+Guarded by CONFIG_MMC_SUNXI_CQE: initialize the CQE engine at probe,
+try the queue path in sunxi_mmc_request() before the legacy ADMA
+path, and service CQE completions at the top of sunxi_mmc_irq().
+---
+ drivers/mmc/host/sunxi-mmc.c | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/drivers/mmc/host/sunxi-mmc.c b/drivers/mmc/host/sunxi-mmc.c
+index 6b69cef..b930bf3 100644
+--- a/drivers/mmc/host/sunxi-mmc.c
++++ b/drivers/mmc/host/sunxi-mmc.c
+@@ -37,6 +37,8 @@
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ 
++#include "sunxi-mmc-cqe.h"
++
+ /* register offset definitions */
+ #define SDXC_REG_GCTRL	(0x00) /* SMC Global Control Register */
+ #define SDXC_REG_CLKCR	(0x04) /* SMC Clock Control Register */
+@@ -301,6 +303,11 @@ struct sunxi_mmc_host {
+ 
+ 	/* timings */
+ 	bool		use_new_timings;
++
++#ifdef CONFIG_MMC_SUNXI_CQE
++	/* eMMC 5.1 Command Queue Engine */
++	struct sunxi_mmc_cqe cqe;
++#endif
+ };
+ 
+ static int sunxi_mmc_reset_host(struct sunxi_mmc_host *host)
+@@ -576,6 +583,13 @@ static irqreturn_t sunxi_mmc_irq(int irq, void *dev_id)
+ 
+ 	spin_lock(&host->lock);
+ 
++#ifdef CONFIG_MMC_SUNXI_CQE
++	if (sunxi_mmc_cqe_irq(&host->cqe) == IRQ_HANDLED) {
++		spin_unlock(&host->lock);
++		return IRQ_HANDLED;
++	}
++#endif
++
+ 	idma_int  = mmc_readl(host, REG_IDST);
+ 	msk_int   = mmc_readl(host, REG_MISTA);
+ 
+@@ -1024,6 +1038,12 @@ static void sunxi_mmc_request(struct mmc_host *mmc, struct mmc_request *mrq)
+ 		return;
+ 	}
+ 
++#ifdef CONFIG_MMC_SUNXI_CQE
++	/* Try the CQE path first; fall back to legacy ADMA otherwise. */
++	if (sunxi_mmc_cqe_request(&host->cqe, mrq))
++		return;
++#endif
++
+ 	if (data) {
+ 		ret = sunxi_mmc_map_dma(host, data);
+ 		if (ret < 0) {
+@@ -1449,6 +1469,17 @@ static int sunxi_mmc_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto error_free_dma;
+ 
++#ifdef CONFIG_MMC_SUNXI_CQE
++	/* Only 8-bit non-removable eMMC hosts expose the command queue block. */
++	if ((mmc->caps & (MMC_CAP_NONREMOVABLE | MMC_CAP_8_BIT_DATA)) ==
++	    (MMC_CAP_NONREMOVABLE | MMC_CAP_8_BIT_DATA)) {
++		ret = sunxi_mmc_cqe_init(&host->cqe, &pdev->dev,
++					 host->reg_base, mmc);
++		if (ret)
++			goto error_free_dma;
++	}
++#endif
++
+ 	/*
+ 	 * If we don't support delay chains in the SoC, we can't use any
+ 	 * of the higher speed modes. Mask them out in case the device
+-- 
+2.56.1
+
