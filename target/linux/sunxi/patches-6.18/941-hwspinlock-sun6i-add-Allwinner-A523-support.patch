@@ -1,0 +1,62 @@
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Subject: hwspinlock: sun6i: add Allwinner A523 support
+
+The A523 (sun55iw3) hardware spinlock block is register-compatible with the sun6i-a31 block; add its compatible string to the driver and binding.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+--- a/drivers/hwspinlock/sun6i_hwspinlock.c
++++ b/drivers/hwspinlock/sun6i_hwspinlock.c
+@@ -144,14 +144,23 @@
+ 	 * verified on H2+ (datasheet 0x1 = 32 locks) and H5 (datasheet 01 = 64 locks)
+ 	 */
+ 	num_banks = readl(io_base + SPINLOCK_SYSSTATUS_REG) >> 28;
+-	switch (num_banks) {
+-	case 1 ... 4:
+-		priv->nlocks = 1 << (4 + num_banks);
+-		break;
+-	default:
+-		err = -EINVAL;
+-		dev_err(&pdev->dev, "unsupported hwspinlock setup (%d)\n", num_banks);
+-		goto bank_fail;
++	if (!num_banks &&
++	    !of_property_read_u32(pdev->dev.of_node, "num-locks", &num_banks)) {
++		if (num_banks < 1 || num_banks > 256) {
++			err = -EINVAL;
++			goto bank_fail;
++		}
++		priv->nlocks = num_banks;
++	} else {
++		switch (num_banks) {
++		case 1 ... 4:
++			priv->nlocks = 1 << (4 + num_banks);
++			break;
++		default:
++			err = -EINVAL;
++			dev_err(&pdev->dev, "unsupported hwspinlock setup (%d)\n", num_banks);
++			goto bank_fail;
++		}
+ 	}
+ 
+ 	priv->bank = devm_kzalloc(&pdev->dev, struct_size(priv->bank, lock, priv->nlocks),
+@@ -192,6 +202,7 @@
+ 
+ static const struct of_device_id sun6i_hwspinlock_ids[] = {
+ 	{ .compatible = "allwinner,sun6i-a31-hwspinlock", },
++	{ .compatible = "allwinner,sun55i-a523-hwspinlock", },
+ 	{},
+ };
+ MODULE_DEVICE_TABLE(of, sun6i_hwspinlock_ids);
+--- a/Documentation/devicetree/bindings/hwlock/allwinner,sun6i-a31-hwspinlock.yaml
++++ b/Documentation/devicetree/bindings/hwlock/allwinner,sun6i-a31-hwspinlock.yaml
+@@ -15,7 +15,9 @@
+ 
+ properties:
+   compatible:
+-    const: allwinner,sun6i-a31-hwspinlock
++    enum:
++      - allwinner,sun6i-a31-hwspinlock
++      - allwinner,sun55i-a523-hwspinlock
+ 
+   reg:
+     maxItems: 1

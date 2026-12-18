@@ -1,0 +1,20 @@
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Subject: arm64: dts: allwinner: cubie-a5e: enable hwspinlock
+
+Enable the A523 hardware spinlock block on the Radxa Cubie A5E as in the vendor device tree.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+@@ -400,6 +400,10 @@
+ 	vcc-pk-supply = <&reg_cldo1>;
+ };
+ 
++&hwspinlock {
++	status = "okay";
++};
++
+ &r_i2c0 {
+ 	status = "okay";
+ 

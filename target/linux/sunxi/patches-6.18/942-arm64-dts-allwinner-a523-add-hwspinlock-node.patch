@@ -1,0 +1,27 @@
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Subject: arm64: dts: allwinner: a523: add hwspinlock node
+
+Add the A523 hardware spinlock block at 0x3005000, clocked and reset through the R CCU, matching the vendor description. Disabled by default.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
+@@ -917,6 +917,17 @@
+ 			#thermal-sensor-cells = <0>;
+ 		};
+ 
++		hwspinlock: hwspinlock@3005000 {
++			compatible = "allwinner,sun55i-a523-hwspinlock";
++			reg = <0x03005000 0x1000>;
++			clocks = <&r_ccu CLK_BUS_R_SPINLOCK>;
++			clock-names = "ahb";
++			resets = <&r_ccu RST_BUS_R_SPINLOCK>;
++			reset-names = "ahb";
++			num-locks = <32>;
++			status = "disabled";
++		};
++
+ 		sid: efuse@3006000 {
+ 			compatible = "allwinner,sun55i-a523-sid",
+ 				     "allwinner,sun50i-a64-sid";
