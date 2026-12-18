@@ -1,0 +1,78 @@
+From f6a1093c7a284a5aafca653848024cb35cf51d2d Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 16:45:27 +0100
+Subject: [PATCH 2/9] clk: sunxi-ng: initialize clock notifiers before
+ publishing providers
+
+Allow CCUs to initialize rate-change notifiers after their clocks have
+been registered but before consumers can look them up. The A523 CPU CCU
+needs this ordering to protect CPU and DSU PLL transitions.
+
+Run the matching cleanup before unregistering clocks on provider/reset
+registration failure and device release. Preserve the registered clock
+count across initialization so error cleanup covers every clock.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ drivers/clk/sunxi-ng/ccu_common.c | 16 +++++++++++++++-
+ drivers/clk/sunxi-ng/ccu_common.h |  3 +++
+ 2 files changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/clk/sunxi-ng/ccu_common.c b/drivers/clk/sunxi-ng/ccu_common.c
+index c7e00f0..58f622a 100644
+--- a/drivers/clk/sunxi-ng/ccu_common.c
++++ b/drivers/clk/sunxi-ng/ccu_common.c
+@@ -163,10 +163,18 @@ static int sunxi_ccu_probe(struct sunxi_ccu *ccu, struct device *dev,
+ 			     i, clk_hw_get_name(&cclk->hw));
+ 	}
+ 
++	i = desc->hw_clks->num;
++
++	if (desc->init) {
++		ret = desc->init();
++		if (ret)
++			goto err_clk_unreg;
++	}
++
+ 	ret = of_clk_add_hw_provider(node, of_clk_hw_onecell_get,
+ 				     desc->hw_clks);
+ 	if (ret)
+-		goto err_clk_unreg;
++		goto err_exit;
+ 
+ 	reset = &ccu->reset;
+ 	reset->rcdev.of_node = node;
+@@ -185,6 +193,9 @@ static int sunxi_ccu_probe(struct sunxi_ccu *ccu, struct device *dev,
+ 
+ err_del_provider:
+ 	of_clk_del_provider(node);
++err_exit:
++	if (desc->exit)
++		desc->exit();
+ err_clk_unreg:
+ 	while (--i >= 0) {
+ 		struct clk_hw *hw = desc->hw_clks->hws[i];
+@@ -205,6 +216,9 @@ static void devm_sunxi_ccu_release(struct device *dev, void *res)
+ 	reset_controller_unregister(&ccu->reset.rcdev);
+ 	of_clk_del_provider(dev->of_node);
+ 
++	if (desc->exit)
++		desc->exit();
++
+ 	for (i = 0; i < desc->hw_clks->num; i++) {
+ 		struct clk_hw *hw = desc->hw_clks->hws[i];
+ 
+diff --git a/drivers/clk/sunxi-ng/ccu_common.h b/drivers/clk/sunxi-ng/ccu_common.h
+index 05096a3..22bbca6 100644
+--- a/drivers/clk/sunxi-ng/ccu_common.h
++++ b/drivers/clk/sunxi-ng/ccu_common.h
+@@ -55,6 +55,9 @@ struct sunxi_ccu_desc {
+ 
+ 	const struct ccu_reset_map	*resets;
+ 	unsigned long			num_resets;
++
++	int (*init)(void);
++	void (*exit)(void);
+ };
+ 
+ void ccu_helper_wait_for_lock(struct ccu_common *common, u32 lock);
