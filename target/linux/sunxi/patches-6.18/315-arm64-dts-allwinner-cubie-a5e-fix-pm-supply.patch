@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 13:30:00 +0100
+Subject: [PATCH] arm64: dts: allwinner: cubie-a5e: fix Port M supply
+
+The V1.2 schematic connects VCC-PM through RP9 to VDD18-LPDDR,
+supplied by BLDO2 at 1.8 V. ALDO3 supplies Port L at 3.3 V.
+
+Use BLDO2 for Port M so the pin controller configures the bank for
+its actual I/O voltage.
+
+Fixes: c2520cd032ae ("arm64: dts: allwinner: a523: add Radxa A5E support")
+Link: https://dl.radxa.com/cubie/a5e/docs/hw/v1.2/radxa_cubie_a5e_schematic_v1.2_20250113.pdf
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+@@ -406,7 +406,7 @@
+  *
+  *	vcc-pl-supply = <&reg_aldo3>;
+  */
+-	vcc-pm-supply = <&reg_aldo3>;
++	vcc-pm-supply = <&reg_bldo2>;
+ };
+ 
+ &uart0 {
