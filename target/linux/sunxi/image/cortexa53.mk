@@ -126,7 +126,7 @@ define Device/radxa_cubie-a5e
   DEVICE_VENDOR := Radxa
   DEVICE_MODEL := Cubie A5E
   DEVICE_PACKAGES := kmod-nvme kmod-usb-dwc3 kmod-usb3 kmod-usb-hid \
-	kmod-iio-sun20i-gpadc kmod-hwmon-core
+	kmod-phy-maxio kmod-iio-sun20i-gpadc kmod-hwmon-core
   SUNXI_EXTRA_DTS := allwinner/sun55i-a527-cubie-a5e-usb3
   SUPPORTED_DEVICES += cubie-a5e
 endef
