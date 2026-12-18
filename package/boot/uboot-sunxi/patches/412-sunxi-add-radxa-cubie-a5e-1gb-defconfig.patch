@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Guation <guation@163.com>
+Date: Mon, 22 Jun 2026 14:23:05 +0800
+Subject: [PATCH] sunxi: add a defconfig for the 1GB Radxa Cubie A5E
+
+The 1GB Cubie A5E requires different DRAM calibration parameters.
+Use the parameters from the vendor bootloader in a separate defconfig
+to preserve the existing configuration for the 2GB and 4GB variants.
+
+Link: https://github.com/Guation/radxa-cubie-a5e-armbian-build/commit/202f1bf3943e2a583e10405f54b206fae9991a98
+
+Signed-off-by: Guation <guation@163.com>
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+
+--- a/board/sunxi/MAINTAINERS
++++ b/board/sunxi/MAINTAINERS
+@@ -549,6 +549,7 @@
+ RADXA CUBIE A5E BOARD
+ M:	Andre Przywara <andre.przywara@arm.com>
+ S:	Maintained
++F:	configs/radxa-cubie-a5e-1gb_defconfig
+ F:	configs/radxa-cubie-a5e_defconfig
+ 
+ SINLINX SINA31s BOARD
+--- /dev/null
++++ b/configs/radxa-cubie-a5e-1gb_defconfig
+@@ -0,0 +1,32 @@
++CONFIG_ARM=y
++CONFIG_ARCH_SUNXI=y
++CONFIG_DEFAULT_DEVICE_TREE="allwinner/sun55i-a527-cubie-a5e"
++CONFIG_SPL=y
++CONFIG_DRAM_SUNXI_DX_ODT=0x07070707
++CONFIG_DRAM_SUNXI_DX_DRI=0x0d0d0d0d
++CONFIG_DRAM_SUNXI_CA_DRI=0x0e0e
++CONFIG_DRAM_SUNXI_ODT_EN=0x84848484
++CONFIG_DRAM_SUNXI_TPR0=0x80808080
++CONFIG_DRAM_SUNXI_TPR1=0x06060606
++CONFIG_DRAM_SUNXI_TPR6=0x3a000000
++CONFIG_DRAM_SUNXI_TPR10=0x882f3333
++CONFIG_DRAM_SUNXI_TPR11=0xe6e6e2e3
++CONFIG_DRAM_SUNXI_TPR12=0x38383031
++CONFIG_MACH_SUN55I_A523=y
++CONFIG_MMC_SUNXI_SLOT_EXTRA=2
++CONFIG_R_I2C_ENABLE=y
++# CONFIG_SYS_MALLOC_CLEAR_ON_INIT is not set
++CONFIG_SPL_I2C=y
++CONFIG_SPL_SYS_I2C_LEGACY=y
++CONFIG_SYS_I2C_MVTWSI=y
++CONFIG_SYS_I2C_SLAVE=0x7f
++CONFIG_SYS_I2C_SPEED=400000
++CONFIG_SUPPORT_EMMC_BOOT=y
++CONFIG_PHY_REALTEK=y
++CONFIG_SUN8I_EMAC=y
++CONFIG_REGULATOR_AXP=y
++CONFIG_AXP717_POWER=y
++CONFIG_AXP_DCDC2_VOLT=920
++CONFIG_AXP_DCDC3_VOLT=1100
++CONFIG_USB_EHCI_HCD=y
++CONFIG_USB_OHCI_HCD=y

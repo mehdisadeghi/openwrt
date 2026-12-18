@@ -129,6 +129,13 @@ define Device/radxa_cubie-a5e
 endef
 TARGET_DEVICES += radxa_cubie-a5e
 
+define Device/radxa_cubie-a5e-1gb
+  $(Device/radxa_cubie-a5e)
+  DEVICE_VARIANT := 1GB
+  SUPPORTED_DEVICES := radxa,cubie-a5e-1gb
+endef
+TARGET_DEVICES += radxa_cubie-a5e-1gb
+
 define Device/xunlong_orangepi-one-plus
   $(Device/sun50i-h6)
   DEVICE_VENDOR := Xunlong

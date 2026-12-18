@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 10:00:00 +0100
+Subject: [PATCH] dt-bindings: arm: sunxi: add the 1GB Radxa Cubie A5E
+
+The 1GB Cubie A5E uses a different DRAM configuration. Add a compatible
+for this variant so firmware can distinguish images with incompatible
+bootloader DRAM settings.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+
+--- a/Documentation/devicetree/bindings/arm/sunxi.yaml
++++ b/Documentation/devicetree/bindings/arm/sunxi.yaml
+@@ -847,7 +847,9 @@
+ 
+       - description: Radxa Cubie A5E
+         items:
+-          - const: radxa,cubie-a5e
++          - enum:
++              - radxa,cubie-a5e
++              - radxa,cubie-a5e-1gb
+           - const: allwinner,sun55i-a527
+ 
+       - description: Remix Mini PC

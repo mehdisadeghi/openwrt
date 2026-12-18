@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 10:00:00 +0100
+Subject: [PATCH] arm64: dts: allwinner: add the 1GB Radxa Cubie A5E
+
+The 1GB variant needs different bootloader DRAM settings. Give it a
+distinct identity so firmware upgrades select the matching bootloader.
+Reuse the existing board description.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+
+--- a/arch/arm64/boot/dts/allwinner/Makefile
++++ b/arch/arm64/boot/dts/allwinner/Makefile
+@@ -55,6 +55,7 @@
+ dtb-$(CONFIG_ARCH_SUNXI) += sun50i-h700-anbernic-rg35xx-h.dtb
+ dtb-$(CONFIG_ARCH_SUNXI) += sun50i-h700-anbernic-rg35xx-plus.dtb
+ dtb-$(CONFIG_ARCH_SUNXI) += sun50i-h700-anbernic-rg35xx-sp.dtb
++dtb-$(CONFIG_ARCH_SUNXI) += sun55i-a527-cubie-a5e-1gb.dtb
+ dtb-$(CONFIG_ARCH_SUNXI) += sun55i-a527-cubie-a5e.dtb
+ dtb-$(CONFIG_ARCH_SUNXI) += sun55i-h728-x96qpro+.dtb
+ dtb-$(CONFIG_ARCH_SUNXI) += sun55i-t527-avaota-a1.dtb
+--- /dev/null
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e-1gb.dts
+@@ -0,0 +1,8 @@
++// SPDX-License-Identifier: (GPL-2.0 OR MIT)
++
++#include "sun55i-a527-cubie-a5e.dts"
++
++/ {
++	model = "Radxa Cubie A5E (1GB)";
++	compatible = "radxa,cubie-a5e-1gb", "allwinner,sun55i-a527";
++};
