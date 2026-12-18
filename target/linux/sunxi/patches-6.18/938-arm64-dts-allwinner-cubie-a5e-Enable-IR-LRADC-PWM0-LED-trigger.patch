@@ -1,0 +1,80 @@
+From: parity lane P0 <parity@localhost>
+Subject: [PATCH] arm64: dts: allwinner: cubie-a5e: Enable IR, LRADC keys, PWM0 ch1 and LED heartbeat
+
+Parity with the vendor board DTS:
+- enable the IR receiver on PH19 ("cir"),
+- enable the LRADC keys (vendor key0=646/VOL+, key1=900/VOL- on a
+  1350 mV reference; mainline driver computes vref = vref-supply * 3/4
+  for the r329 variant, so a fixed 1.8 V supply yields the vendor
+  1350 mV reference; key voltages scaled from the vendor 10-bit key
+  values),
+- enable PWM0 and route channel 1 to PD22 as the vendor does,
+- add the heartbeat trigger to the user LED (vendor "radxa:blue:user"
+  had linux,default-trigger = "heartbeat").
+
+Signed-off-by: parity lane P0 <parity@localhost>
+---
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts	2026-12-17 13:28:45.724546808 +0100
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts	2026-12-17 13:28:45.748741796 +0100
+@@ -72,6 +72,7 @@
+ 		use-led {
+ 			function = LED_FUNCTION_ACTIVITY;
+ 			color = <LED_COLOR_ID_BLUE>;
++			linux,default-trigger = "heartbeat";
+ 			gpios = <&r_pio 0 5 GPIO_ACTIVE_LOW>; /* PL5 */
+ 		};
+ 	};
+@@ -107,6 +108,15 @@
+ 		regulator-always-on;
+ 	};
+ 
++	reg_lradc_vref: lradc-vref {
++		/* LRADC internal 1350 mV reference: driver scales by 3/4 */
++		compatible = "regulator-fixed";
++		regulator-name = "lradc-vref";
++		regulator-min-microvolt = <1800000>;
++		regulator-max-microvolt = <1800000>;
++		regulator-always-on;
++	};
++
+ 	reg_usb_vbus: vbus {
+ 		compatible = "regulator-fixed";
+ 		regulator-name = "usb-vbus";
+@@ -588,6 +598,37 @@
+ 	status = "okay";
+ };
+ 
++&irrx {
++	pinctrl-names = "default";
++	pinctrl-0 = <&cir_ph19_pin>;
++	status = "okay";
++};
++
++&lradc {
++	vref-supply = <&reg_lradc_vref>;
++	status = "okay";
++
++	button-0 {
++		label = "Volume Up";
++		linux,code = <115>;
++		channel = <0>;
++		voltage = <852000>;
++	};
++
++	button-1 {
++		label = "Volume Down";
++		linux,code = <114>;
++		channel = <0>;
++		voltage = <1187000>;
++	};
++};
++
++&pwm0 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&pwm0_1_d22_pin>;
++	status = "okay";
++};
++
+ /*
+  * Cluster 1 is unstable at its top OPPs under multi-core load at the
+  * voltages the AXP323 can supply, so cap it at 1.68 GHz. The 1.8/1.99 GHz
