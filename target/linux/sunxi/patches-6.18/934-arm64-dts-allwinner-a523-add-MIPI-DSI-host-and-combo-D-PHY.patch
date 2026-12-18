@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Midgy BALON <midgy971@gmail.com>
+Date: Sat, 20 Jun 2026 23:43:07 +0000
+Subject: [PATCH] arm64: dts: allwinner: a523: add MIPI-DSI host and combo D-PHY
+
+Describe the A523 MIPI-DSI host (dsi1 @0x5508000) and the shared DSI/LVDS
+combo D-PHY (dsi-phy @0x5509000). Disabled by default; boards with a DSI
+panel enable them and attach a panel endpoint.
+
+Signed-off-by: Midgy BALON <midgy971@gmail.com>
+---
+ arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi | 21 +++++++++
+ 1 file changed, 21 insertions(+)
+
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
+@@ -686,4 +686,25 @@
+ 			status = "disabled";
+ 		};
+ 
++		dsi_phy: phy@5509000 {
++			compatible = "allwinner,sun55i-a523-dsi-combo-phy";
++			reg = <0x05509000 0x1000>;
++			clocks = <&ccu CLK_COMBOPHY_DSI1>;
++			clock-names = "bus";
++			resets = <&ccu RST_BUS_MIPI_DSI1>;
++			#phy-cells = <0>;
++			status = "disabled";
++		};
++
++		dsi: dsi@5508000 {
++			compatible = "allwinner,sun55i-a523-mipi-dsi";
++			reg = <0x05508000 0x1000>;
++			interrupts = <GIC_SPI 132 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&ccu CLK_BUS_MIPI_DSI1>, <&ccu CLK_MIPI_DSI1>;
++			clock-names = "bus", "mod";
++			resets = <&ccu RST_BUS_MIPI_DSI1>;
++			phys = <&dsi_phy>;
++			status = "disabled";
++		};
++
+ 		rtc: rtc@7090000 {

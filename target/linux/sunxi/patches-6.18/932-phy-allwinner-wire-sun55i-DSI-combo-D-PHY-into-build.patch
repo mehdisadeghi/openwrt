@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Midgy BALON <midgy971@gmail.com>
+Date: Sat, 20 Jun 2026 23:43:05 +0000
+Subject: [PATCH] phy: allwinner: wire sun55i DSI combo D-PHY into build
+
+Wire the new sun55i DSI/LVDS combo D-PHY driver into the build.
+
+Signed-off-by: Midgy BALON <midgy971@gmail.com>
+---
+ drivers/phy/allwinner/Kconfig  | 11 +++++++++++
+ drivers/phy/allwinner/Makefile |  1 +
+ 2 files changed, 12 insertions(+)
+
+diff --git a/drivers/phy/allwinner/Kconfig b/drivers/phy/allwinner/Kconfig
+--- a/drivers/phy/allwinner/Kconfig
++++ b/drivers/phy/allwinner/Kconfig
+@@ -96,3 +96,14 @@
+ 	  found in the Allwinner A523 SoC.
+ 	  This driver supports the high-speed PHY's host mode.
+ 	  The first two USB2 ports use PHY_SUN4I_USB instead.
++
++config PHY_SUN55I_DSI_COMBO
++	tristate "Allwinner sun55i DSI/LVDS combo D-PHY Support"
++	depends on ARCH_SUNXI || COMPILE_TEST
++	depends on HAS_IOMEM && COMMON_CLK
++	depends on RESET_CONTROLLER
++	select GENERIC_PHY
++	select GENERIC_PHY_MIPI_DPHY
++	help
++	  Choose this option to support the MIPI-DSI/LVDS combo D-PHY found
++	  on the Allwinner sun55i (A523/A527/T527) SoCs.
+diff --git a/drivers/phy/allwinner/Makefile b/drivers/phy/allwinner/Makefile
+--- a/drivers/phy/allwinner/Makefile
++++ b/drivers/phy/allwinner/Makefile
+@@ -8,2 +8,3 @@
+ obj-$(CONFIG_PHY_SUN55I_USB3_PCIE)	+= phy-sun55i-usb3-pcie.o
+ obj-$(CONFIG_PHY_SUN55I_USB2)	+= phy-sun55i-usb2.o
++obj-$(CONFIG_PHY_SUN55I_DSI_COMBO)	+= phy-sun55i-dsi-combo.o
