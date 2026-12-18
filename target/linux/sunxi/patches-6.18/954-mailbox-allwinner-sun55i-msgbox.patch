@@ -1,0 +1,470 @@
+diff --git a/drivers/mailbox/Kconfig b/drivers/mailbox/Kconfig
+index 29f16f2..fa7552f 100644
+--- a/drivers/mailbox/Kconfig
++++ b/drivers/mailbox/Kconfig
+@@ -391,3 +391,11 @@ config RISCV_SBI_MPXY_MBOX
+ 	  If unsure say N.
+ 
+ endif
++
++config MAILBOX_SUN55I
++	tristate "Allwinner sun55i message box driver"
++	depends on ARCH_SUNXI || COMPILE_TEST
++	default n
++	help
++	  Support for the Allwinner A523/T527 message box at 0x3003000
++	  (4 processor regions, 12 channels, local_id based routing).
+diff --git a/drivers/mailbox/Makefile b/drivers/mailbox/Makefile
+index 81820a4..56ee96e 100644
+--- a/drivers/mailbox/Makefile
++++ b/drivers/mailbox/Makefile
+@@ -82,3 +82,4 @@ obj-$(CONFIG_CIX_MBOX)	+= cix-mailbox.o
+ obj-$(CONFIG_BCM74110_MAILBOX)	+= bcm74110-mailbox.o
+ 
+ obj-$(CONFIG_RISCV_SBI_MPXY_MBOX)	+= riscv-sbi-mpxy-mbox.o
++obj-$(CONFIG_MAILBOX_SUN55I)	+= sun55i-msgbox.o
+diff --git a/drivers/mailbox/sun55i-msgbox.c b/drivers/mailbox/sun55i-msgbox.c
+new file mode 100644
+index 0000000..f1d2d1a
+--- /dev/null
++++ b/drivers/mailbox/sun55i-msgbox.c
+@@ -0,0 +1,438 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Allwinner sun55i (A523/T527, sun55iw3) message box driver.
++ *
++ * Port of the vendor bsp/drivers/msgbox/sunxi-msgbox.c (Allwinner
++ * Technology, GPL-2.0-or-later) restricted to the sun55iw3 hardware
++ * data, trimmed to mainline mailbox_controller semantics.
++ *
++ * Hardware: one 0x1000 register window per processor (ARM:0, DSP:1,
++ * CPUS:2, RV:3), each window holding per-remote "n" channel groups of
++ * 0x100 bytes:
++ *   0x20 READ_IRQ_ENABLE(n), 0x24 READ_IRQ_STATUS(n)
++ *   0x30 WRITE_IRQ_ENABLE(n), 0x34 WRITE_IRQ_STATUS(n)
++ *   0x60 MSG_STATUS(n,p)  (FIFO occupancy, 4 bits)
++ *   0x70 MSG_FIFO(n,p)    (32-bit message slot)
++ *   0x80 WRITE_IRQ_THRESHOLD(n,p)
++ * 4 channels per processor pair, FIFO depth 8, 12 channels total
++ * (3 remotes x 4). Channel id in DT: n * 4 + p.
++ */
++
++#include <linux/bitops.h>
++#include <linux/clk.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/mailbox_controller.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_irq.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++#include <linux/spinlock.h>
++
++static inline void mb_set_bits(void __iomem *reg, u32 mask)
++{
++	writel(readl(reg) | mask, reg);
++}
++
++static inline void mb_clear_field(void __iomem *reg, u32 mask)
++{
++	writel(readl(reg) & ~mask, reg);
++}
++
++static inline u32 mb_get_field(void __iomem *reg, u32 mask)
++{
++	return readl(reg) & mask;
++}
++
++#define SUNXI_MSGBOX_OFFSET(n)			(0x100 * (n))
++#define SUNXI_MSGBOX_READ_IRQ_ENABLE(n)		(0x20 + SUNXI_MSGBOX_OFFSET(n))
++#define SUNXI_MSGBOX_READ_IRQ_STATUS(n)		(0x24 + SUNXI_MSGBOX_OFFSET(n))
++#define SUNXI_MSGBOX_WRITE_IRQ_ENABLE(n)	(0x30 + SUNXI_MSGBOX_OFFSET(n))
++#define SUNXI_MSGBOX_WRITE_IRQ_STATUS(n)	(0x34 + SUNXI_MSGBOX_OFFSET(n))
++#define SUNXI_MSGBOX_MSG_STATUS(n, p)		(0x60 + SUNXI_MSGBOX_OFFSET(n) + 4 * (p))
++#define SUNXI_MSGBOX_MSG_FIFO(n, p)		(0x70 + SUNXI_MSGBOX_OFFSET(n) + 4 * (p))
++#define SUNXI_MSGBOX_WRITE_IRQ_THRESHOLD(n, p)	(0x80 + SUNXI_MSGBOX_OFFSET(n) + 4 * (p))
++
++/* SUNXI_MSGBOX_READ_IRQ_ENABLE / _STATUS: one bit per channel */
++#define RD_IRQ_EN_MASK		0x1
++#define RD_IRQ_EN_SHIFT(p)	((p) * 2)
++#define RD_IRQ_PEND_MASK	0x1
++#define RD_IRQ_PEND_SHIFT(p)	((p) * 2)
++
++/* SUNXI_MSGBOX_WRITE_IRQ_ENABLE / _STATUS: one bit per channel */
++#define WR_IRQ_EN_MASK		0x1
++#define WR_IRQ_EN_SHIFT(p)	((p) * 2 + 1)
++#define WR_IRQ_PEND_MASK	0x1
++#define WR_IRQ_PEND_SHIFT(p)	((p) * 2 + 1)
++
++/* SUNXI_MSGBOX_MSG_STATUS */
++#define MSG_NUM_MASK		0xF
++
++/* SUNXI_MSGBOX_WRITE_IRQ_THRESHOLD */
++#define WR_IRQ_THR_MASK		0x3
++
++/* TSR-style busy wait timeout for FIFO flush loops */
++#define MSGBOX_FLUSH_TIMEOUT		msecs_to_jiffies(10)
++
++/*
++ * sun55iw3 processors: ARM:0, DSP:1, CPUS:2, RV:3.
++ * to_coef_n[sender][receiver] = coefficient N used by the sender to
++ * address the receiver; to_remote_id[local][n] = remote processor id.
++ * -1 marks unsupported pairs.
++ */
++struct sun55i_msgbox_hwdata {
++	int processors_max;
++	int channels_max;
++	int fifo_msg_max;
++	int mbox_num_chans;
++	int to_coef_n[4][4];
++	int to_remote_id[4][4];
++};
++
++static const struct sun55i_msgbox_hwdata sun55i_msgbox_hwdata = {
++	.processors_max = 4,
++	.channels_max = 4,
++	.fifo_msg_max = 8,
++	.mbox_num_chans = 12,
++	.to_coef_n = {
++		{ -1, 1, 0, 2 },
++		{ 0, -1, 1, 2 },
++		{ 0, 1, -1, 2 },
++		{ 2, 1, 0, -1 },
++	},
++	.to_remote_id = {
++		{ 2, 1, 3, -1 },
++		{ 0, 2, 3, -1 },
++		{ 0, 1, 3, -1 },
++		{ 2, 1, 0, -1 },
++	},
++};
++
++struct sun55i_msgbox {
++	struct mbox_controller controller;
++	const struct sun55i_msgbox_hwdata *hwdata;
++	struct device *dev;
++	struct clk *clk;
++	struct reset_control *reset;
++	int *irq;
++	int irq_cnt;
++	int local_id;
++	void __iomem *base_addr[];
++};
++
++static inline int sun55i_msgbox_remote_id(struct sun55i_msgbox *mb, int local_id, int n)
++{
++	return mb->hwdata->to_remote_id[local_id][n];
++}
++
++static inline int sun55i_msgbox_coef_n(struct sun55i_msgbox *mb, int sender, int receiver)
++{
++	return mb->hwdata->to_coef_n[sender][receiver];
++}
++
++static void __iomem *sun55i_msgbox_reg_base(struct sun55i_msgbox *mb, int id)
++{
++	return mb->base_addr[id];
++}
++
++static inline void sun55i_msgbox_chan_to_np(struct sun55i_msgbox *mb,
++					    struct mbox_chan *chan, int *n, int *p)
++{
++	int id = chan - chan->mbox->chans;
++
++	*n = id / mb->hwdata->channels_max;
++	*p = id % mb->hwdata->channels_max;
++}
++
++static bool sun55i_msgbox_peek_data(struct mbox_chan *chan)
++{
++	struct sun55i_msgbox *mb = chan->con_priv;
++	int n, p;
++
++	sun55i_msgbox_chan_to_np(mb, chan, &n, &p);
++	return !!(readl(sun55i_msgbox_reg_base(mb, mb->local_id) +
++			SUNXI_MSGBOX_MSG_STATUS(n, p)) & MSG_NUM_MASK);
++}
++
++static void sun55i_msgbox_read_handler(struct sun55i_msgbox *mb, struct mbox_chan *chan,
++				       void __iomem *base, int n, int p)
++{
++	unsigned long timeout = jiffies + MSGBOX_FLUSH_TIMEOUT;
++	u32 msg;
++
++	while (sun55i_msgbox_peek_data(chan) && time_before(jiffies, timeout)) {
++		msg = readl(base + SUNXI_MSGBOX_MSG_FIFO(n, p));
++		mbox_chan_received_data(chan, &msg);
++	}
++
++	/* Pending can only be cleared once the FIFO is empty. */
++	mb_set_bits(base + SUNXI_MSGBOX_READ_IRQ_STATUS(n),
++		 RD_IRQ_PEND_MASK << RD_IRQ_PEND_SHIFT(p));
++}
++
++static irqreturn_t sun55i_msgbox_handler(int irq, void *dev_id)
++{
++	struct sun55i_msgbox *mb = dev_id;
++	struct mbox_chan *chan;
++	int n, p, i;
++
++	for (i = 0; i < mb->hwdata->mbox_num_chans; i++) {
++		int remote_id, remote_n;
++		void __iomem *read_base, *write_base;
++
++		chan = &mb->controller.chans[i];
++		sun55i_msgbox_chan_to_np(mb, chan, &n, &p);
++		remote_id = sun55i_msgbox_remote_id(mb, mb->local_id, n);
++		remote_n = sun55i_msgbox_coef_n(mb, remote_id, mb->local_id);
++		read_base = sun55i_msgbox_reg_base(mb, mb->local_id);
++		write_base = sun55i_msgbox_reg_base(mb, remote_id);
++
++		if (mb_get_field(read_base + SUNXI_MSGBOX_READ_IRQ_ENABLE(n),
++			      RD_IRQ_EN_MASK << RD_IRQ_EN_SHIFT(p)) &&
++		    mb_get_field(read_base + SUNXI_MSGBOX_READ_IRQ_STATUS(n),
++			      RD_IRQ_PEND_MASK << RD_IRQ_PEND_SHIFT(p)))
++			sun55i_msgbox_read_handler(mb, chan, read_base, n, p);
++	}
++
++	return IRQ_HANDLED;
++}
++
++static int sun55i_msgbox_startup(struct mbox_chan *chan)
++{
++	struct sun55i_msgbox *mb = chan->con_priv;
++	int n, p, remote_id, remote_n;
++	void __iomem *read_base, *write_base;
++	unsigned long timeout = jiffies + MSGBOX_FLUSH_TIMEOUT;
++
++	sun55i_msgbox_chan_to_np(mb, chan, &n, &p);
++	remote_id = sun55i_msgbox_remote_id(mb, mb->local_id, n);
++	remote_n = sun55i_msgbox_coef_n(mb, remote_id, mb->local_id);
++	read_base = sun55i_msgbox_reg_base(mb, mb->local_id);
++	write_base = sun55i_msgbox_reg_base(mb, remote_id);
++
++	/* Flush read FIFO and clear read IRQ pending before transfer. */
++	while (sun55i_msgbox_peek_data(chan) && time_before(jiffies, timeout))
++		readl(read_base + SUNXI_MSGBOX_MSG_FIFO(n, p));
++	mb_set_bits(read_base + SUNXI_MSGBOX_READ_IRQ_STATUS(n),
++		 RD_IRQ_PEND_MASK << RD_IRQ_PEND_SHIFT(p));
++
++	/* Enable read IRQ. */
++	mb_set_bits(read_base + SUNXI_MSGBOX_READ_IRQ_ENABLE(n),
++		 RD_IRQ_EN_MASK << RD_IRQ_EN_SHIFT(p));
++
++	/* Clear remote's write IRQ pending and enable it (txdone source). */
++	mb_set_bits(write_base + SUNXI_MSGBOX_WRITE_IRQ_STATUS(remote_n),
++		 WR_IRQ_PEND_MASK << WR_IRQ_PEND_SHIFT(p));
++	mb_set_bits(write_base + SUNXI_MSGBOX_WRITE_IRQ_ENABLE(remote_n),
++		 WR_IRQ_EN_MASK << WR_IRQ_EN_SHIFT(p));
++
++	/* Write IRQ threshold: fire when FIFO not full. */
++	writel(0, write_base + SUNXI_MSGBOX_WRITE_IRQ_THRESHOLD(remote_n, p));
++
++	return 0;
++}
++
++static int sun55i_msgbox_send_data(struct mbox_chan *chan, void *data)
++{
++	struct sun55i_msgbox *mb = chan->con_priv;
++	int n, p, remote_id, remote_n;
++	void __iomem *write_base;
++	u32 msg, occupancy;
++
++	msg = *(u32 *)data;
++	sun55i_msgbox_chan_to_np(mb, chan, &n, &p);
++	remote_id = sun55i_msgbox_remote_id(mb, mb->local_id, n);
++	remote_n = sun55i_msgbox_coef_n(mb, remote_id, mb->local_id);
++	write_base = sun55i_msgbox_reg_base(mb, remote_id);
++
++	occupancy = readl(write_base + SUNXI_MSGBOX_MSG_STATUS(remote_n, p)) & MSG_NUM_MASK;
++	if (occupancy >= mb->hwdata->fifo_msg_max)
++		return -EBUSY;
++
++	writel(msg, write_base + SUNXI_MSGBOX_MSG_FIFO(remote_n, p));
++	return 0;
++}
++
++static void sun55i_msgbox_shutdown(struct mbox_chan *chan)
++{
++	struct sun55i_msgbox *mb = chan->con_priv;
++	int n, p, remote_id, remote_n;
++	void __iomem *read_base, *write_base;
++	unsigned long timeout = jiffies + MSGBOX_FLUSH_TIMEOUT;
++
++	sun55i_msgbox_chan_to_np(mb, chan, &n, &p);
++	remote_id = sun55i_msgbox_remote_id(mb, mb->local_id, n);
++	remote_n = sun55i_msgbox_coef_n(mb, remote_id, mb->local_id);
++	read_base = sun55i_msgbox_reg_base(mb, mb->local_id);
++	write_base = sun55i_msgbox_reg_base(mb, remote_id);
++
++	mb_clear_field(write_base + SUNXI_MSGBOX_WRITE_IRQ_ENABLE(remote_n),
++		   WR_IRQ_EN_MASK << WR_IRQ_EN_SHIFT(p));
++	mb_set_bits(write_base + SUNXI_MSGBOX_WRITE_IRQ_STATUS(remote_n),
++		 WR_IRQ_PEND_MASK << WR_IRQ_PEND_SHIFT(p));
++
++	do {
++		while (sun55i_msgbox_peek_data(chan) && time_before(jiffies, timeout))
++			readl(read_base + SUNXI_MSGBOX_MSG_FIFO(n, p));
++		mb_clear_field(read_base + SUNXI_MSGBOX_READ_IRQ_ENABLE(n),
++			   RD_IRQ_EN_MASK << RD_IRQ_EN_SHIFT(p));
++		mb_set_bits(read_base + SUNXI_MSGBOX_READ_IRQ_STATUS(n),
++			 RD_IRQ_PEND_MASK << RD_IRQ_PEND_SHIFT(p));
++	} while (mb_get_field(read_base + SUNXI_MSGBOX_READ_IRQ_STATUS(n),
++			  RD_IRQ_PEND_MASK << RD_IRQ_PEND_SHIFT(p)) &&
++		 time_before(jiffies, timeout));
++}
++
++static bool sun55i_msgbox_last_tx_done(struct mbox_chan *chan)
++{
++	return true;
++}
++
++static const struct mbox_chan_ops sun55i_msgbox_chan_ops = {
++	.startup	= sun55i_msgbox_startup,
++	.send_data	= sun55i_msgbox_send_data,
++	.shutdown	= sun55i_msgbox_shutdown,
++	.peek_data	= sun55i_msgbox_peek_data,
++	.last_tx_done	= sun55i_msgbox_last_tx_done,
++};
++
++static struct mbox_chan *sun55i_msgbox_xlate(struct mbox_controller *mbox,
++					     const struct of_phandle_args *sp)
++{
++	if (sp->args[0] >= mbox->num_chans)
++		return ERR_PTR(-EINVAL);
++
++	return &mbox->chans[sp->args[0]];
++}
++
++static void sun55i_msgbox_disable_irq(struct sun55i_msgbox *mb)
++{
++	int i, j;
++
++	for (i = 0; i < mb->hwdata->processors_max - 1; i++) {
++		int remote_id = sun55i_msgbox_remote_id(mb, mb->local_id, i);
++		int remote_n = sun55i_msgbox_coef_n(mb, remote_id, mb->local_id);
++		void __iomem *read_base = sun55i_msgbox_reg_base(mb, mb->local_id);
++		void __iomem *write_base = sun55i_msgbox_reg_base(mb, remote_id);
++		u32 rd_en = readl(read_base + SUNXI_MSGBOX_READ_IRQ_ENABLE(i));
++		u32 wr_en = readl(write_base + SUNXI_MSGBOX_WRITE_IRQ_ENABLE(remote_n));
++
++		for (j = 0; j < mb->hwdata->channels_max; j++) {
++			rd_en &= ~(RD_IRQ_EN_MASK << RD_IRQ_EN_SHIFT(j));
++			wr_en &= ~(WR_IRQ_EN_MASK << WR_IRQ_EN_SHIFT(j));
++		}
++		writel(rd_en, read_base + SUNXI_MSGBOX_READ_IRQ_ENABLE(i));
++		writel(wr_en, write_base + SUNXI_MSGBOX_WRITE_IRQ_ENABLE(remote_n));
++	}
++}
++
++static int sun55i_msgbox_probe(struct platform_device *pdev)
++{
++	const struct sun55i_msgbox_hwdata *hwdata = &sun55i_msgbox_hwdata;
++	struct device *dev = &pdev->dev;
++	struct sun55i_msgbox *mb;
++	struct mbox_chan *chans;
++	int i, ret;
++
++	mb = devm_kzalloc(dev, sizeof(*mb) + sizeof(void __iomem *) * hwdata->processors_max,
++			  GFP_KERNEL);
++	if (!mb)
++		return -ENOMEM;
++	mb->hwdata = hwdata;
++	mb->dev = dev;
++
++	mb->clk = devm_clk_get(dev, "msgbox");
++	if (IS_ERR(mb->clk))
++		return dev_err_probe(dev, PTR_ERR(mb->clk), "msgbox clk\n");
++
++	mb->reset = devm_reset_control_get_exclusive(dev, "rst");
++	if (IS_ERR(mb->reset))
++		return dev_err_probe(dev, PTR_ERR(mb->reset), "reset\n");
++
++	for (i = 0; i < hwdata->processors_max; i++) {
++		mb->base_addr[i] = devm_platform_ioremap_resource(pdev, i);
++		if (IS_ERR(mb->base_addr[i]))
++			return dev_err_probe(dev, PTR_ERR(mb->base_addr[i]),
++					     "region %d\n", i);
++	}
++
++	ret = of_property_read_u32(dev->of_node, "local_id", &mb->local_id);
++	if (ret)
++		return dev_err_probe(dev, ret, "local_id\n");
++	if (mb->local_id >= hwdata->processors_max)
++		return dev_err_probe(dev, -EINVAL, "bad local_id %u\n", mb->local_id);
++
++	mb->irq_cnt = of_irq_count(dev->of_node);
++	if (mb->irq_cnt <= 0)
++		return dev_err_probe(dev, -EINVAL, "no interrupts\n");
++	mb->irq = devm_kcalloc(dev, mb->irq_cnt, sizeof(*mb->irq), GFP_KERNEL);
++	if (!mb->irq)
++		return -ENOMEM;
++
++	for (i = 0; i < mb->irq_cnt; i++) {
++		mb->irq[i] = of_irq_get(dev->of_node, i);
++		if (mb->irq[i] <= 0)
++			return dev_err_probe(dev, mb->irq[i] ?: -EINVAL,
++					     "irq %d\n", i);
++		ret = devm_request_irq(dev, mb->irq[i], sun55i_msgbox_handler, 0,
++				       dev_name(dev), mb);
++		if (ret)
++			return dev_err_probe(dev, ret, "request irq %d\n", i);
++	}
++
++	ret = reset_control_deassert(mb->reset);
++	if (ret)
++		return dev_err_probe(dev, ret, "deassert reset\n");
++	ret = clk_prepare_enable(mb->clk);
++	if (ret) {
++		reset_control_assert(mb->reset);
++		return dev_err_probe(dev, ret, "enable clk\n");
++	}
++	sun55i_msgbox_disable_irq(mb);
++
++	chans = devm_kcalloc(dev, hwdata->mbox_num_chans, sizeof(*chans), GFP_KERNEL);
++	if (!chans) {
++		clk_disable_unprepare(mb->clk);
++		return -ENOMEM;
++	}
++	for (i = 0; i < hwdata->mbox_num_chans; i++)
++		chans[i].con_priv = mb;
++
++	mb->controller.dev = dev;
++	mb->controller.ops = &sun55i_msgbox_chan_ops;
++	mb->controller.chans = chans;
++	mb->controller.num_chans = hwdata->mbox_num_chans;
++	mb->controller.of_xlate = sun55i_msgbox_xlate;
++	mb->controller.txdone_poll = true;
++	mb->controller.txpoll_period = 5;
++
++	platform_set_drvdata(pdev, mb);
++	ret = devm_mbox_controller_register(dev, &mb->controller);
++	if (ret) {
++		clk_disable_unprepare(mb->clk);
++		return dev_err_probe(dev, ret, "mbox register\n");
++	}
++
++	dev_info(dev, "sun55i msgbox probed (local_id %d, %d channels)\n",
++		 mb->local_id, hwdata->mbox_num_chans);
++	return 0;
++}
++
++static const struct of_device_id sun55i_msgbox_of_match[] = {
++	{ .compatible = "allwinner,sun55iw3-msgbox" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, sun55i_msgbox_of_match);
++
++static struct platform_driver sun55i_msgbox_driver = {
++	.probe	= sun55i_msgbox_probe,
++	.driver = {
++		.name		= "sun55i-msgbox",
++		.of_match_table = sun55i_msgbox_of_match,
++	},
++};
++module_platform_driver(sun55i_msgbox_driver);
++
++MODULE_DESCRIPTION("Allwinner sun55i (A523/T527) message box driver");
++MODULE_LICENSE("GPL v2");
+\ No newline at end of file
