@@ -343,3 +343,17 @@ define KernelPackage/mailbox-sun55i/description
 endef
 
 $(eval $(call KernelPackage,mailbox-sun55i))
+
+define KernelPackage/typec-axp717
+  TITLE:=AXP717 USB Type-C Port Controller
+  KCONFIG:=CONFIG_TYPEC_AXP717
+  FILES:=$(LINUX_DIR)/drivers/usb/typec/axp717-typec.ko
+  AUTOLOAD:=$(call AutoLoad,55,axp717-typec,1)
+  DEPENDS:=@TARGET_sunxi
+endef
+
+define KernelPackage/typec-axp717/description
+  X-Powers AXP717 USB Type-C port controller (Cubie A5E CC port)
+endef
+
+$(eval $(call KernelPackage,typec-axp717))

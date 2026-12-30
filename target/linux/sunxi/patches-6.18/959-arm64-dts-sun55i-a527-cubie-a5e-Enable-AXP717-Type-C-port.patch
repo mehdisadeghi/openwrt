@@ -1,0 +1,13 @@
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+@@ -543,6 +543,10 @@
+ 		usb-power {
+ 			compatible = "x-powers,axp717-usb-power-supply";
+ 		};
++
++		typec-port {
++			compatible = "x-powers,axp717-typec";
++		};
+ 	};
+ 
+ 	axp323: pmic@36 {

@@ -132,7 +132,7 @@ define Device/radxa_cubie-a5e
 	kmod-phy-maxio kmod-iio-sun20i-gpadc kmod-hwmon-core kmod-sunxi-ir input-support kmod-input-evdev \
 	kmod-sound-soc-sunxi-i2s kmod-sound-soc-sunxi-spdif \
 	kmod-sound-sun55i-a523-codec kmod-sound-sun50i-dmic \
-	kmod-crypto-sun55i-ce kmod-mailbox-sun55i
+	kmod-crypto-sun55i-ce kmod-mailbox-sun55i kmod-typec-axp717
   SUNXI_EXTRA_DTS := allwinner/sun55i-a527-cubie-a5e-usb3
   SUPPORTED_DEVICES += cubie-a5e
 endef
