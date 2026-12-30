@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Sun, 14 Dec 2026 01:35:00 +0100
+Subject: [PATCH] arm64: dts: allwinner: cubie-a5e: cap Cluster 1 at 1.68 GHz
+
+Cluster 1 is unstable at its top OPPs (1.8/1.99 GHz) under multi-core
+load at the voltages the AXP323 can supply, locking the SoC when
+userspace ramps all four big cores. Cap the table at 1.68 GHz by
+deleting the two top OPP nodes in the board DTS; the shared dtsi keeps
+them for other A523 boards.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+@@ -423,3 +423,14 @@
+ 	usb1_vbus-supply = <&reg_usb_vbus>;
+ 	status = "okay";
+ };
++
++/*
++ * Cluster 1 is unstable at its top OPPs under multi-core load at the
++ * voltages the AXP323 can supply, so cap it at 1.68 GHz. The 1.8/1.99 GHz
++ * OPPs are removed here rather than in the shared dtsi, which other A523
++ * boards may still use.
++ */
++&cpu_b_opp_table {
++	/delete-node/ opp-1800000000;
++	/delete-node/ opp-1992000000;
++};

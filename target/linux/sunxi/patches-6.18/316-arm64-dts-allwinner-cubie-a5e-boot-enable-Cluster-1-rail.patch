@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Sat, 13 Dec 2026 23:30:00 +0100
+Subject: [PATCH] arm64: dts: allwinner: cubie-a5e: boot-enable Cluster 1 rail
+
+Cluster 1 (cpu@400-cpu@700) is powered by vdd-cpub, the AXP323 (pmic@36)
+DCDC1. TF-A releases Cluster 1 from reset before Linux, but the rail is
+only enabled when the AXP323 regulator probes, which happens after SMP
+bringup, so CPU4 hangs on power-up. Mark the rail boot-on so the
+regulator core enables it as early as possible.
+
+DCDC1 and DCDC2 are dual-phased on the AXP323; coupling them with a 10 mV
+max spread makes the regulator core step both phases in lockstep instead
+of jumping DCDC1 alone, which otherwise trips the PMIC during DVFS.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+@@ -347,12 +347,24 @@
+ 			/* Supplies the "big" cluster (1.8 GHz cores) */
+ 			reg_dcdc1_323: dcdc1 {
+ 				regulator-always-on;
+-				regulator-min-microvolt = <900000>;
++				regulator-boot-on;
++				regulator-min-microvolt = <500000>;
+ 				regulator-max-microvolt = <1160000>;
+ 				regulator-name = "vdd-cpub";
++				regulator-coupled-with = <&reg_dcdc2_323>;
++				regulator-coupled-max-spread = <10000>;
+ 			};
+ 
+ 			/* DCDC2 is polyphased with DCDC1 */
++			reg_dcdc2_323: dcdc2 {
++				regulator-always-on;
++				regulator-boot-on;
++				regulator-min-microvolt = <500000>;
++				regulator-max-microvolt = <1160000>;
++				regulator-name = "vdd-cpub-ph2";
++				regulator-coupled-with = <&reg_dcdc1_323>;
++				regulator-coupled-max-spread = <10000>;
++			};
+ 
+ 			/* RISC-V management core supply */
+ 			reg_dcdc3_323: dcdc3 {
