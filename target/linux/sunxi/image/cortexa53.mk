@@ -128,7 +128,7 @@ define Device/radxa_cubie-a5e
   DEVICE_PACKAGES := audio-support kmod-drm-sun4i kmod-drm-sun8i-mixer kmod-drm-dw-hdmi-cec kmod-rc-core \
 	kmod-drm-sun8i-dw-hdmi kmod-drm-dw-hdmi-i2s-audio kmod-drm-client kmod-sound-soc-sun4i-i2s \
 	kmod-sound-soc-simple-card kmod-nvme kmod-usb-dwc3 kmod-usb3 kmod-usb-hid \
-	kmod-drm-panfrost kmod-aic8800 aic8800d80-firmware \
+	kmod-drm-panfrost kmod-drm-virtio-gpu kmod-aic8800 aic8800d80-firmware \
 	kmod-btaic aic8800d80-bt-firmware wpad-basic-mbedtls \
 	kmod-phy-maxio kmod-iio-sun20i-gpadc kmod-hwmon-core kmod-sunxi-ir input-support kmod-input-evdev \
 	kmod-sound-soc-sunxi-i2s kmod-sound-soc-sunxi-spdif \
