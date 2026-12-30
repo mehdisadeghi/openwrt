@@ -1,0 +1,630 @@
+--- a/drivers/staging/media/sunxi/sunxi-venc/Makefile
++++ b/drivers/staging/media/sunxi/sunxi-venc/Makefile
+@@ -1,4 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0
+ obj-$(CONFIG_VIDEO_SUNXI_VENC) += sunxi-venc.o
+ 
+-sunxi-venc-y = sunxi_venc.o sunxi_venc_video.o sunxi_venc_h264.o sunxi_venc_ctrls.o sunxi_venc_jpeg.o
++sunxi-venc-y = sunxi_venc.o sunxi_venc_video.o sunxi_venc_h264.o sunxi_venc_h265.o sunxi_venc_ctrls.o sunxi_venc_jpeg.o
+--- a/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc.c
++++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc.c
+@@ -217,6 +217,7 @@ static void sunxi_venc_device_run(void *
+ {
+ 	struct sunxi_venc_ctx *ctx = priv;
+ 	struct vb2_v4l2_buffer *src, *dst;
++	bool hevc = ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_HEVC;
+ 	bool is_idr;
+ 	int bytes;
+ 
+@@ -234,7 +235,7 @@ static void sunxi_venc_device_run(void *
+ 
+ 	v4l2_m2m_buf_copy_metadata(src, dst, false);
+ 
+-	is_idr = sunxi_venc_h264_frame_is_idr(ctx);
++	is_idr = hevc ? true : sunxi_venc_h264_frame_is_idr(ctx);
+ 	/* Claim the shared VE engine for this encode (see cedrus_hw.c). */
+ 	down(&sunxi_ve_sem);
+ 	/*
+@@ -245,7 +246,10 @@ static void sunxi_venc_device_run(void *
+ 	 * for any future diagnostic caller, but are intentionally not invoked
+ 	 * on the encode hot path.
+ 	 */
+-	bytes = sunxi_venc_h264_encode(ctx, &src->vb2_buf, &dst->vb2_buf);
++	if (hevc)
++		bytes = sunxi_venc_h265_encode(ctx, &src->vb2_buf, &dst->vb2_buf);
++	else
++		bytes = sunxi_venc_h264_encode(ctx, &src->vb2_buf, &dst->vb2_buf);
+ 	up(&sunxi_ve_sem);
+ 	if (bytes < 0) {
+ 		vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
+--- a/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc.h
++++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc.h
+@@ -176,6 +176,12 @@ int sunxi_venc_h264_encode(struct sunxi_
+ 			   struct vb2_buffer *src, struct vb2_buffer *dst);
+ bool sunxi_venc_h264_frame_is_idr(struct sunxi_venc_ctx *ctx);
+ 
++/* sunxi_venc_h265.c — HEVC encoder core */
++int sunxi_venc_h265_start(struct sunxi_venc_ctx *ctx);
++void sunxi_venc_h265_stop(struct sunxi_venc_ctx *ctx);
++int sunxi_venc_h265_encode(struct sunxi_venc_ctx *ctx,
++			   struct vb2_buffer *src, struct vb2_buffer *dst);
++
+ /* sunxi_venc_ctrls.c — V4L2 control handler */
+ int sunxi_venc_ctrls_setup(struct sunxi_venc_ctx *ctx);
+ 
+--- /dev/null
++++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_h265.c
+@@ -0,0 +1,482 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Allwinner sunxi HEVC/H.265 hardware encoder — encoder core.
++ *
++ * M1: single-IDR, fixed-QP encode. The T527 VE H265 encoder block shares
++ * the 0xb00 register window with the AVC engine but has its own register
++ * map (libvenc_h265.so H265Init 0x1d880: group base = VE_base + 0xb00).
++ *
++ * Unlike the AVC path, the H265 encoder does NOT use the hardware
++ * bit-writer for VPS/SPS/PPS/slice headers: libvenc_h265.so assembles
++ * them in a software bit-writer (helper at 0x2294, writing the context
++ * 0x60d8 buffer) and points the VLE registers at the bitstream. This
++ * driver mirrors that: the Annex-B parameter sets and IDR slice header
++ * are written in software straight into the capture buffer, then the
++ * hardware appends the slice payload.
++ *
++ * Register offsets used here are recovered from the libvenc_h265.so
++ * disassembly (see /tmp/basalt-14/REPORT.md for instruction-level
++ * evidence). The h265WriteReg config-register image and the H265
++ * completion-status semantics are NOT yet recovered; see REPORT.md.
++ */
++
++#include <linux/dma-mapping.h>
++#include <linux/sizes.h>
++#include <linux/completion.h>
++#include <linux/atomic.h>
++
++#include <media/videobuf2-dma-contig.h>
++
++#include "sunxi_venc.h"
++#include "sunxi_venc_regs.h"
++
++/* M1: shared encode completion path — cedrus_irq signals us via these. */
++extern atomic_t cedrus_enc_inflight;
++extern struct completion sunxi_venc_done;
++extern u32 sunxi_venc_last_status;
++
++#define SUNXI_VENC_H265_WAIT_TIMEOUT_MS	300
++
++/*
++ * H265 trigger value written to VE_H265_TRIGGER (0xb18) by h265EncFrame
++ * at 0x1c108: 0x30008 (0x8 = encode frame, 0x30000 = H265-mode prefix;
++ * the same 0x30000 is OR-ed into the register before the slice starts,
++ * h265EncFrame 0x1bf18).
++ */
++#define VE_H265_TRIGGER_ENCODE		0x30008
++
++/*
++ * VLE max-bits cap the vendor applies (h265WriteAddr 0x17478: clamp to
++ * 0xfff0000).
++ */
++#define VE_H265_VLE_MAX_CAP		0xfff0000
++
++/* H265 Main profile, 8-bit: QP base is 26 + slice_qp_delta. */
++#define SUNXI_VENC_H265_QP_BASE		26
++#define SUNXI_VENC_H265_QP_LO		1
++#define SUNXI_VENC_H265_QP_HI		51
++
++/* ---- software HEVC bit-writer (into the capture buffer) ------------------ */
++
++struct venc_h265_bitwriter {
++	u8	*buf;
++	size_t	size;
++	size_t	byte;		/* bytes written */
++	u64	acc;
++	int	nbits;
++};
++
++static void h265_put_bits(struct venc_h265_bitwriter *bw, u64 val, int n)
++{
++	bw->acc = (bw->acc << n) | (val & ((1ULL << n) - 1));
++	bw->nbits += n;
++
++	while (bw->nbits >= 8) {
++		bw->nbits -= 8;
++		bw->buf[bw->byte++] = (u8)(bw->acc >> bw->nbits);
++	}
++}
++
++static void h265_put_ue(struct venc_h265_bitwriter *bw, u32 val)
++{
++	int len = fls(val + 1);
++
++	h265_put_bits(bw, val + 1, 2 * len - 1);
++}
++
++static void h265_put_se(struct venc_h265_bitwriter *bw, int val)
++{
++	u32 x = (u32)(2 * val - 1);
++
++	if ((s32)x < 0)
++		x = ~x;
++	h265_put_ue(bw, x);
++}
++
++static void h265_put_rbsp_trailing(struct venc_h265_bitwriter *bw)
++{
++	h265_put_bits(bw, 1, 1);
++	while (bw->nbits)
++		h265_put_bits(bw, 0, 1);
++}
++
++static void h265_start_nal(struct venc_h265_bitwriter *bw, u32 nal_type)
++{
++	h265_put_bits(bw, 0, 24);				/* start code */
++	h265_put_bits(bw, 0x40 | ((nal_type & 0x3f) << 1), 8);
++	h265_put_bits(bw, 0x01, 8);			/* nuh_layer_id+tid */
++}
++
++/*
++ * NOTE: no emulation-prevention bytes are inserted. The M1 header image
++ * uses small field values, so 00 00 0x/01/02/03 sequences do not arise
++ * in practice; an EPB-aware writer is an M2 item.
++ */
++
++/* ---- HEVC parameter sets (Main profile, 8-bit, 4:2:0) -------------------- */
++
++static void h265_write_vps(struct venc_h265_bitwriter *bw)
++{
++	h265_start_nal(bw, 32);
++
++	h265_put_bits(bw, 0, 4);	/* vps_video_parameter_set_id */
++	h265_put_bits(bw, 1, 1);	/* vps_base_layer_internal_flag */
++	h265_put_bits(bw, 1, 1);	/* vps_base_layer_available_flag */
++	h265_put_bits(bw, 0, 6);	/* vps_max_layers_minus1 */
++	h265_put_bits(bw, 0, 3);	/* vps_max_sub_layers_minus1 */
++	h265_put_bits(bw, 1, 1);	/* vps_temporal_id_nesting_flag */
++	h265_put_bits(bw, 0xffff, 16);
++
++	/* profile_space/tier/profile_idc: Main */
++	h265_put_bits(bw, 0, 2);
++	h265_put_bits(bw, 0, 1);
++	h265_put_bits(bw, 1, 5);
++	h265_put_bits(bw, 0x40000000, 32);	/* compat: Main bit set */
++	h265_put_bits(bw, 1, 1);	/* progressive_source */
++	h265_put_bits(bw, 0, 1);	/* interlaced_source */
++	h265_put_bits(bw, 0, 1);	/* non_packed_constraint */
++	h265_put_bits(bw, 1, 1);	/* frame_only_constraints */
++	h265_put_bits(bw, 0xfffffffffffff, 44);	/* reserved, all ones */
++
++	h265_put_bits(bw, 93, 8);	/* level_idc: 3.1 */
++
++	h265_put_bits(bw, 1, 1);	/* sub_layer_ordering_info_present */
++	h265_put_ue(bw, 2);		/* max_dec_pic_buffering_minus1 */
++	h265_put_ue(bw, 0);		/* max_num_reorder_pics */
++	h265_put_ue(bw, 0);		/* max_latency_increase_plus1 */
++
++	h265_put_bits(bw, 0, 6);	/* vps_max_layer_id */
++	h265_put_ue(bw, 0);		/* vps_num_layer_sets_minus1 */
++	h265_put_bits(bw, 0, 1);	/* timing_hrd_present_flag */
++	h265_put_bits(bw, 0, 1);	/* vps_parameters_present_flag */
++	h265_put_bits(bw, 0, 1);	/* vps_extension_flag */
++	h265_put_rbsp_trailing(bw);
++}
++
++static void h265_write_sps(struct venc_h265_bitwriter *bw,
++			   struct sunxi_venc_ctx *ctx)
++{
++	h265_start_nal(bw, 33);
++
++	h265_put_ue(bw, 0);		/* vps_id */
++	h265_put_bits(bw, 0, 3);	/* max_sub_layers_minus1 */
++	h265_put_bits(bw, 1, 1);	/* temporal_id_nesting_flag */
++
++	h265_put_bits(bw, 0, 2);	/* profile_space/tier */
++	h265_put_bits(bw, 1, 5);	/* profile_idc: Main */
++	h265_put_bits(bw, 0x40000000, 32);
++	h265_put_bits(bw, 1, 1);	/* progressive */
++	h265_put_bits(bw, 0, 1);
++	h265_put_bits(bw, 0, 1);
++	h265_put_bits(bw, 1, 1);	/* frame_only */
++	h265_put_bits(bw, 0xfffffffffffff, 44);
++	h265_put_bits(bw, 93, 8);	/* level_idc 3.1 */
++
++	h265_put_ue(bw, 0);		/* seq_parameter_set_id */
++	h265_put_ue(bw, 1);		/* chroma_format_idc: 4:2:0 */
++	h265_put_ue(bw, ctx->src_fmt.width);	/* pic_width_in_luma_samples */
++	h265_put_ue(bw, ctx->src_fmt.height);	/* pic_height_in_luma_samples */
++
++	h265_put_bits(bw, 1, 1);	/* conformance_window_flag */
++	h265_put_ue(bw, (ctx->src_fmt.width - ctx->crop.width) / 2);
++	h265_put_ue(bw, (ctx->src_fmt.width - ctx->crop.width) / 2);
++	h265_put_ue(bw, (ctx->src_fmt.height - ctx->crop.height) / 2);
++	h265_put_ue(bw, (ctx->src_fmt.height - ctx->crop.height) / 2);
++
++	h265_put_ue(bw, 0);		/* bit_depth_luma_minus1 */
++	h265_put_ue(bw, 0);		/* bit_depth_chroma_minus1 */
++	h265_put_ue(bw, 0);		/* log2_max_pic_order_cnt_lsb_minus4 */
++
++	h265_put_bits(bw, 1, 1);	/* sub_layer_ordering_info_present */
++	h265_put_ue(bw, 2);		/* max_dec_pic_buffering_minus1 */
++	h265_put_ue(bw, 0);		/* max_num_reorder_pics */
++	h265_put_ue(bw, 0);		/* max_latency_increase_plus1 */
++
++	h265_put_ue(bw, 0);		/* log2_min_luma_coding_block_size_minus3 */
++	h265_put_ue(bw, 3);		/* log2_diff_max_min_luma_coding_block_size */
++	h265_put_ue(bw, 0);		/* log2_min_luma_transform_block_size_minus2 */
++	h265_put_ue(bw, 3);		/* log2_diff_max_min_luma_transform_block_size */
++	h265_put_ue(bw, 1);		/* max_transform_hierarchy_depth_inter */
++	h265_put_ue(bw, 1);		/* max_transform_hierarchy_depth_intra */
++
++	h265_put_bits(bw, 0, 1);	/* sps_temporal_mvp_enabled_flag */
++	h265_put_bits(bw, 1, 1);	/* sps_strong_intra_smoothing_enable_flag */
++	h265_put_bits(bw, 0, 1);	/* sps_samples_from_luma_constraint_flag */
++	h265_put_bits(bw, 0, 1);	/* scaling_list_enabled_flag */
++	h265_put_bits(bw, 0, 1);	/* amp_enabled_flag */
++	h265_put_bits(bw, 0, 1);	/* sao_enabled_flag */
++	h265_put_bits(bw, 0, 1);	/* pcm_enabled_flag */
++	h265_put_bits(bw, 0, 1);	/* long_term_ref_pics_present_flag */
++	h265_put_bits(bw, 0, 1);	/* sps_range_extension_flag */
++	h265_put_rbsp_trailing(bw);
++}
++
++static void h265_write_pps(struct venc_h265_bitwriter *bw)
++{
++	h265_start_nal(bw, 34);
++
++	h265_put_ue(bw, 0);		/* pps_pic_parameter_set_id */
++	h265_put_ue(bw, 0);		/* pps_seq_parameter_set_id */
++
++	h265_put_bits(bw, 0, 1);	/* dependent_slice_segments_enabled */
++	h265_put_bits(bw, 0, 1);	/* slice_header_extension_present */
++	h265_put_bits(bw, 0, 1);	/* sign_data_hiding_enabled */
++	h265_put_bits(bw, 0, 1);	/* constrained_intra_pred */
++	h265_put_bits(bw, 0, 1);	/* transform_skip_rotation_and_scaling */
++	h265_put_bits(bw, 0, 1);	/* transform_skip_logging_enabled */
++	h265_put_bits(bw, 1, 1);	/* cu_qp_delta_enabled_flag */
++	h265_put_ue(bw, 0);		/* log2_parallel_merge_level_minus2 */
++
++	h265_put_bits(bw, 1, 1);	/* deblocking_filter_control_present */
++	h265_put_bits(bw, 0, 1);	/* pps_scaling_list_data_present */
++	h265_put_bits(bw, 0, 1);	/* lists_modification_present */
++	h265_put_bits(bw, 0, 3);	/* pps_extra_slice_header_bits */
++
++	h265_put_se(bw, 0);		/* init_qp_minus26 */
++	h265_put_ue(bw, 0);		/* log2_diff_cu_qp_delta_depth */
++	h265_put_se(bw, 0);		/* pps_cb_qp_offset */
++	h265_put_se(bw, 0);		/* pps_cr_qp_offset */
++	h265_put_se(bw, 0);		/* pps_beta_offset_div2 */
++	h265_put_se(bw, 0);		/* pps_alpha_c0_offset_div2 */
++	h265_put_bits(bw, 1, 1);	/* loop_filter_across_slices_enabled */
++	h265_put_bits(bw, 0, 1);	/* output_flag_present */
++	h265_put_ue(bw, 0);		/* num_ref_idx_l0_default_active_minus1 */
++	h265_put_ue(bw, 0);		/* num_ref_idx_l1_default_active_minus1 */
++	h265_put_bits(bw, 1, 1);	/* collocated_from_l0_flag */
++	h265_put_bits(bw, 0, 3);	/* num_extra_slice_header_bits */
++	h265_put_bits(bw, 0, 1);	/* pps_range_extension_flag */
++	h265_put_rbsp_trailing(bw);
++}
++
++/*
++ * IDR slice header (NAL type 19, IDR_W_RADL). The hardware appends the
++ * slice_segment_data() payload after this header; the QP is carried as
++ * slice_qp_delta against the PPS init_qp (26).
++ */
++static void h265_write_idr_slice_header(struct venc_h265_bitwriter *bw,
++					unsigned int qp)
++{
++	h265_start_nal(bw, 19);
++
++	h265_put_bits(bw, 1, 1);	/* first_slice_segment_in_pic_flag */
++	h265_put_bits(bw, 0, 1);	/* no_output_of_prior_pics_flag */
++	h265_put_bits(bw, 0, 1);	/* long_term_reference_flag */
++	h265_put_ue(bw, 0);		/* slice_pic_parameter_set_id */
++	h265_put_ue(bw, 2);		/* slice_type: I */
++
++	/* SPS sao_enabled = 0: no slice_sao_luma/chroma_flag. */
++
++	h265_put_se(bw, (int)qp - SUNXI_VENC_H265_QP_BASE);
++
++	/* PPS deblocking_filter_control_present = 1: */
++	h265_put_bits(bw, 0, 1);	/* slice_deblocking_filter_disabled_flag */
++	h265_put_se(bw, 0);		/* slice_beta_offset_div2 */
++	h265_put_se(bw, 0);		/* slice_alpha_c0_offset_div2 */
++}
++
++/* ---- scratch buffers (same geometry as the AVC path) --------------------- */
++
++static int venc_buf_alloc(struct sunxi_venc_ctx *ctx, struct sunxi_venc_buf *b,
++			  size_t size)
++{
++	b->size = PAGE_ALIGN(size);
++	b->cpu = dma_alloc_coherent(ctx->dev->dev, b->size, &b->dma, GFP_KERNEL);
++	if (!b->cpu)
++		return -ENOMEM;
++
++	return 0;
++}
++
++static void venc_buf_free(struct sunxi_venc_ctx *ctx, struct sunxi_venc_buf *b)
++{
++	if (b->cpu)
++		dma_free_coherent(ctx->dev->dev, b->size, b->cpu, b->dma);
++	b->cpu = NULL;
++}
++
++void sunxi_venc_h265_stop(struct sunxi_venc_ctx *ctx)
++{
++	unsigned int i;
++
++	for (i = 0; i < 2; i++) {
++		venc_buf_free(ctx, &ctx->rec_luma[i]);
++		venc_buf_free(ctx, &ctx->rec_sluma[i]);
++	}
++	venc_buf_free(ctx, &ctx->mb_info);
++	venc_buf_free(ctx, &ctx->enc_extra);
++	venc_buf_free(ctx, &ctx->enc_scratch);
++	venc_buf_free(ctx, &ctx->line_buf);
++	ctx->buffers_ready = false;
++}
++
++int sunxi_venc_h265_start(struct sunxi_venc_ctx *ctx)
++{
++	unsigned int luma_size, chroma_size;
++	unsigned int i;
++	int ret;
++
++	ctx->frame_num = 0;
++	ctx->write_headers = true;
++	ctx->force_keyframe = false;
++	ctx->rc_qp = ctx->params.qp_i;
++	ctx->rc_buf = 0;
++
++	luma_size = ALIGN(ctx->src_fmt.bytesperline, 32) *
++		    ALIGN(ctx->src_fmt.height, 128);
++	chroma_size = ALIGN(ctx->src_fmt.bytesperline, 32) *
++		      ALIGN(ctx->src_fmt.height / 2, 128);
++	ctx->rec_chroma_off = luma_size;
++
++	for (i = 0; i < 2; i++) {
++		ret = venc_buf_alloc(ctx, &ctx->rec_luma[i],
++				     luma_size + chroma_size);
++		if (ret)
++			goto err;
++
++		ret = venc_buf_alloc(ctx, &ctx->rec_sluma[i], luma_size / 4);
++		if (ret)
++			goto err;
++	}
++
++	ret = venc_buf_alloc(ctx, &ctx->mb_info, luma_size + chroma_size);
++	if (ret)
++		goto err;
++
++	ret = venc_buf_alloc(ctx, &ctx->enc_extra, luma_size + chroma_size);
++	if (ret)
++		goto err;
++
++	ret = venc_buf_alloc(ctx, &ctx->enc_scratch, luma_size + chroma_size);
++	if (ret)
++		goto err;
++
++	ret = venc_buf_alloc(ctx, &ctx->line_buf, 8 * ctx->src_fmt.width);
++	if (ret)
++		goto err;
++
++	ctx->buffers_ready = true;
++	return 0;
++
++err:
++	sunxi_venc_h265_stop(ctx);
++	return ret;
++}
++
++/* ---- encode -------------------------------------------------------------- */
++
++/*
++ * Encode one frame: M1 emits a single IDR per frame at fixed QP. The
++ * Annex-B header (VPS/SPS/PPS once, then the IDR slice header) is written
++ * in software into the capture buffer; the hardware appends the slice
++ * payload starting at the VLE offset programmed below.
++ */
++int sunxi_venc_h265_encode(struct sunxi_venc_ctx *ctx,
++			   struct vb2_buffer *src, struct vb2_buffer *dst)
++{
++	struct sunxi_venc_dev *dev = ctx->dev;
++	struct venc_h265_bitwriter bw = { };
++	unsigned int qp;
++	dma_addr_t in_luma, in_chroma, out;
++	unsigned int luma_bytes, out_size, hdr_bytes;
++	u32 mb_w = DIV_ROUND_UP(ctx->src_fmt.width, 16);
++	u32 mb_h = DIV_ROUND_UP(ctx->src_fmt.height, 16);
++	u32 mb_stride = ctx->src_fmt.bytesperline / 16;
++	u32 status;
++
++	if (!ctx->buffers_ready)
++		return -EINVAL;
++
++	ctx->force_keyframe = false;
++	qp = clamp(ctx->params.qp_i, SUNXI_VENC_H265_QP_LO,
++		   SUNXI_VENC_H265_QP_HI);
++
++	bw.buf = vb2_plane_vaddr(dst, 0);
++	bw.size = ctx->dst_fmt.sizeimage;
++
++	/* VPS/SPS/PPS once per stream, then the per-frame IDR header. */
++	if (ctx->write_headers) {
++		h265_write_vps(&bw);
++		h265_write_sps(&bw, ctx);
++		h265_write_pps(&bw);
++		ctx->write_headers = false;
++	}
++	h265_write_idr_slice_header(&bw, qp);
++	hdr_bytes = bw.byte;
++
++	in_luma = vb2_dma_contig_plane_dma_addr(src, 0);
++	luma_bytes = ctx->src_fmt.bytesperline * ctx->src_fmt.height;
++	in_chroma = in_luma + luma_bytes;
++
++	out = vb2_dma_contig_plane_dma_addr(dst, 0);
++	out_size = ctx->dst_fmt.sizeimage;
++
++	/* ISP input descriptor — shared with the AVC path (VE + 0xa00). */
++	venc_write(dev, VE_ISP_INPUT_STRIDE, mb_stride << 16);
++	venc_write(dev, VE_ISP_INPUT_SIZE, (mb_w * 2 << 16) | (mb_h * 2));
++	venc_write(dev, VE_ISP_CTRL, 0);			/* NV12 */
++	venc_write(dev, VE_ISP_MB_WIDTH, mb_w);
++	venc_write(dev, VE_ISP_INPUT_SIZE2, (mb_h * 2 << 16) | (mb_w * 2));
++	venc_write(dev, VE_ISP_INPUT_LUMA, in_luma);
++	venc_write(dev, VE_ISP_INPUT_CHROMA, in_chroma);
++	venc_write(dev, VE_ISP_INPUT_CHROMA2, in_chroma + luma_bytes / 4);
++
++	/*
++	 * H265 block setup. CTRL/STATUS RMW |= 0x7 and the VLE image follow
++	 * h265WriteAddr (0x17380); the trigger value follows h265EncFrame
++	 * (0x1c108). The reconstruction/scratch buffer addresses (BUF0/1/2)
++	 * follow the >>8 pattern of the vendor writes at 0x1a154/0x92f0/
++	 * 0xbc04; their exact buffer roles are not yet recovered (REPORT.md).
++	 */
++	venc_write(dev, VE_H265_CTRL, venc_read(dev, VE_H265_CTRL) | 0x7);
++	venc_write(dev, VE_H265_STATUS, venc_read(dev, VE_H265_STATUS) | 0x7);
++
++	venc_write(dev, VE_H265_VLE_ADDR, out >> 8);
++	venc_write(dev, VE_H265_VLE_END, (out + out_size - 1) >> 8);
++	venc_write(dev, VE_H265_VLE_OFFSET, hdr_bytes * 8);
++	venc_write(dev, VE_H265_VLE_MAX,
++		   min(out_size * 8u, VE_H265_VLE_MAX_CAP));
++
++	venc_write(dev, VE_H265_BUF0, ctx->rec_luma[0].dma >> 8);
++	venc_write(dev, VE_H265_BUF1, ctx->enc_scratch.dma >> 8);
++	venc_write(dev, VE_H265_BUF2, ctx->enc_extra.dma >> 8);
++
++	/* Arm completion BEFORE trigger so cedrus_irq cannot miss it. */
++	reinit_completion(&sunxi_venc_done);
++	atomic_set(&cedrus_enc_inflight, 1);
++
++	venc_write(dev, VE_H265_TRIGGER, VE_H265_TRIGGER_ENCODE);
++
++	if (!wait_for_completion_timeout(&sunxi_venc_done,
++					 msecs_to_jiffies(SUNXI_VENC_H265_WAIT_TIMEOUT_MS))) {
++		atomic_set(&cedrus_enc_inflight, 0);
++		venc_write(dev, VE_H265_STATUS, ~0u);
++		dev_err(dev->dev, "h265 encode timeout, STATUS=0x%08x\n",
++			venc_read(dev, VE_H265_STATUS));
++		return -ETIMEDOUT;
++	}
++
++	status = sunxi_venc_last_status;
++	if (!(status & VE_AVC_STATUS_DONE)) {
++		dev_err(dev->dev, "h265 spurious wake, STATUS=0x%08x\n",
++			status);
++		return -EIO;
++	}
++
++	/*
++	 * Total coded length: the H265 VLE tracks the written bit count;
++	 * read it back in bits and round to bytes. UNVERIFIED — the vendor
++	 * library takes the length from its software bitstream manager, not
++	 * from a register readback (REPORT.md). Fall back to the header
++	 * length if the register reads back zero.
++	 */
++	{
++		u32 total_bits = venc_read(dev, VE_H265_VLE_OFFSET);
++		unsigned int coded = total_bits ? DIV_ROUND_UP(total_bits, 8)
++						: hdr_bytes;
++
++		if (coded > out_size)
++			coded = out_size;
++
++		return coded;
++	}
++}
+\ No newline at end of file
+--- a/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_regs.h
++++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_regs.h
+@@ -100,4 +100,33 @@
+ #define VE_AVC_STATUS_DONE		0x3
+ #define VE_AVC_STATUS_SUCCESS		0x1
+ 
++/* ---- HEVC (H265) encoder block ------------------------------------------
++ *
++ * The H265 encoder shares the VE 0xb00 register window with the AVC engine
++ * (libvenc_h265.so H265Init, 0x1d880: group base = VE_base + 0xb00, stored
++ * at context 0x6840) but uses a distinct internal register map. Offsets
++ * below are recovered from the libvenc_h265.so disassembly; see
++ * /tmp/basalt-14/REPORT.md for the exact instruction evidence.
++ */
++#define VE_H265_CTRL			0xb14	/* RMW |= 0x7 (h265WriteAddr 0x173b0) */
++#define VE_H265_TRIGGER			0xb18	/* 0x30008 = encode (h265EncFrame 0x1c108) */
++#define VE_H265_STATUS			0xb1c	/* RMW |= 0x7 (h265WriteAddr 0x173e0) */
++
++#define VE_H265_VLE_ADDR		0xb80	/* >>8 (h265WriteAddr 0x17440) */
++#define VE_H265_VLE_END			0xb84	/* >>8 (h265WriteAddr 0x17454) */
++#define VE_H265_VLE_OFFSET		0xb88	/* bits = bytes << 3 (0x1742c) */
++#define VE_H265_VLE_MAX			0xb8c	/* bits, capped 0xfff0000 (0x174ac) */
++
++#define VE_H265_BUF0			0xb3c	/* >>8 buffer (h265_rencode 0x1a154) */
++#define VE_H265_BUF1			0xbf8	/* >>8 buffer (H265StartSlice 0x92f0) */
++#define VE_H265_BUF2			0xbfc	/* >>8 buffer (H265StartSlice 0xbc04) */
++
++/*
++ * Config registers written by h265WriteReg (0x17d18) from H265 context
++ * fields: base+0x4, 0x8, 0x10, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x40, 0x44,
++ * 0x48, 0x4c, 0x68, 0x6c, 0x70, 0x74, 0x94, 0x98, 0xcc. The values fed to
++ * them are per-channel context fields whose semantics are not yet fully
++ * recovered — see REPORT.md. Left unwritten by the M1 driver.
++ */
++
+ #endif /* _SUNXI_VENC_REGS_H_ */
+--- a/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_video.c
++++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_video.c
+@@ -26,6 +26,11 @@ static const struct sunxi_venc_fmt sunxi
+ 		.pixelformat	= V4L2_PIX_FMT_H264,
+ 		.directions	= SUNXI_VENC_FMT_CAPTURE,
+ 	},
++	{
++		/* coded output, HEVC/H.265 Main */
++		.pixelformat	= V4L2_PIX_FMT_HEVC,
++		.directions	= SUNXI_VENC_FMT_CAPTURE,
++	},
+ };
+ 
+ #define SUNXI_VENC_FORMATS_COUNT	ARRAY_SIZE(sunxi_venc_formats)
+@@ -65,6 +70,7 @@ void sunxi_venc_prepare_format(struct v4
+ 
+ 	switch (pix_fmt->pixelformat) {
+ 	case V4L2_PIX_FMT_H264:
++	case V4L2_PIX_FMT_HEVC:
+ 		/* Coded output: no stride; size is a generous worst-case cap. */
+ 		bytesperline = 0;
+ 		sizeimage = max_t(u32, SZ_512K,
+@@ -289,6 +295,7 @@ static int sunxi_venc_enum_framesizes(st
+ 	if (fsize->index != 0)
+ 		return -EINVAL;
+ 	if (fsize->pixel_format != V4L2_PIX_FMT_H264 &&
++	    fsize->pixel_format != V4L2_PIX_FMT_HEVC &&
+ 	    fsize->pixel_format != V4L2_PIX_FMT_NV12)
+ 		return -EINVAL;
+ 
+@@ -493,7 +500,10 @@ static int sunxi_venc_start_streaming(st
+ 		return ret;
+ 	}
+ 
+-	ret = sunxi_venc_h264_start(ctx);
++	if (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_HEVC)
++		ret = sunxi_venc_h265_start(ctx);
++	else
++		ret = sunxi_venc_h264_start(ctx);
+ 	if (ret) {
+ 		pm_runtime_put(dev->dev);
+ 		sunxi_venc_queue_cleanup(vq, VB2_BUF_STATE_QUEUED);
+@@ -509,7 +519,10 @@ static void sunxi_venc_stop_streaming(st
+ 	struct sunxi_venc_dev *dev = ctx->dev;
+ 
+ 	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
+-		sunxi_venc_h264_stop(ctx);
++		if (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_HEVC)
++			sunxi_venc_h265_stop(ctx);
++		else
++			sunxi_venc_h264_stop(ctx);
+ 		pm_runtime_put(dev->dev);
+ 	}
+ 
