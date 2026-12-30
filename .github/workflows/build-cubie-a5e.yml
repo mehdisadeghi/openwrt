@@ -22,6 +22,9 @@ jobs:
 
       - uses: DeterminateSystems/nix-installer-action@v23
 
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
       - name: Cache downloaded sources
         uses: actions/cache@v4
         with:
