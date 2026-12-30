@@ -1,0 +1,32 @@
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
+@@ -91,6 +91,7 @@
+ #include "cedrus.h"
+ #include "cedrus_dec.h"
+ #include "cedrus_hw.h"
++#include "cedrus_regs.h"
+ 
+ /* ------------------------------------------------------------------ */
+ /* Register map: DECJPEG block (base 0x0e00 from VE base)              */
+@@ -337,13 +338,18 @@ static void cedrus_jpeg_trigger(struct c
+ 	struct cedrus_dev *dev = ctx->dev;
+ 	u32 reg = cedrus_read(dev, VE_TOP_CTRL);
+ 
+-	cedrus_write(dev, VE_TOP_CTRL, reg | VE_TOP_SEL_JPEG);
++	cedrus_write(dev, VE_TOP_CTRL,
++		     VE_MODE_REC_WR_MODE_2MB | VE_MODE_DDR_MODE_BW_128 |
++		     VE_TOP_SEL_JPEG | (reg & ~VE_MODE_DISABLED));
+ 	/* 0x14 = decode control bits 7/8 plus irq enables. [V-lib] */
+ 	cedrus_write(dev, VE_JPEG_INT_CTRL,
+ 		     VE_JPEG_CTRL_BITS | VE_JPEG_INT_MASK);
+-	reg = ((VE_JPEG_TRIGGER_JPEG | (ctx->jpeg_chroma_fmt << 3)) << 24) |
+-	      VE_JPEG_TRIGGER_VLD;
++	/* Vendor writes byte3 (chroma format | 3) during init, then
++	 * byte0 = 0x0e to kick the VLD. Do it as two ordered writes so the
++	 * trigger is not latched before the format byte is visible. */
++	reg = (VE_JPEG_TRIGGER_JPEG | (ctx->jpeg_chroma_fmt << 3)) << 24;
+ 	cedrus_write(dev, VE_JPEG_TRIGGER, reg);
++	cedrus_write(dev, VE_JPEG_TRIGGER, reg | VE_JPEG_TRIGGER_VLD);
+ }
+ 
+ static enum cedrus_irq_status
