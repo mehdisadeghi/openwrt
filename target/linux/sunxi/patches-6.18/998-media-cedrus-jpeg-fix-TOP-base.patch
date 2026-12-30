@@ -1,0 +1,28 @@
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
+@@ -126,9 +126,8 @@
+ #define VE_JPEG_C0_GRAY			(1U << 31)	/* [V-lib] grey select */
+ 
+ /* VE TOP block: module select word at TOP+0x00, bit 5 = JPEG [V]. */
+-#define VE_TOP_BASE			0x800	/* [V] ve_plat_sun55iw6.h */
++#define VE_TOP_BASE			0x000	/* [V] libVE group 0 / ve_plat_common.c */
+ #define VE_TOP_CTRL			(VE_TOP_BASE + 0x00) /* [V] "top reg 0x00" */
+-#define VE_TOP_RESET			(VE_TOP_BASE + 0x04) /* [V] BSP top reset bits 0/4 */
+ #define VE_TOP_CLR			(VE_TOP_BASE + 0x1c) /* [V] bit8/10 cleared for JPEG */
+ #define VE_TOP_SEL_JPEG		(0x1 << 5)	/* [V] libVE 0x3e2c orr #0x20 */
+ 
+@@ -291,13 +290,7 @@ static int cedrus_jpeg_setup(struct cedr
+ 		return -EINVAL;
+ 	if (!w || !h) return -EINVAL;
+ 
+-	/* BSP pulses the top reset bits 0/4 when enabling the VE clocks,
+-	 * and setTopRegistersJpeg clears TOP+0x1c bits 8/10. Do the same
+-	 * before programming DECJPEG. */
+-	reg = cedrus_read(dev, VE_TOP_RESET);
+-	cedrus_write(dev, VE_TOP_RESET, reg | 0x11);
+-	reg = cedrus_read(dev, VE_TOP_RESET);
+-	cedrus_write(dev, VE_TOP_RESET, reg & ~0x11);
++	/* setTopRegistersJpeg clears TOP+0x1c bits 8/10 before use. */
+ 	reg = cedrus_read(dev, VE_TOP_CLR);
+ 	cedrus_write(dev, VE_TOP_CLR, reg & ~((1U << 8) | (1U << 10)));
+ 
