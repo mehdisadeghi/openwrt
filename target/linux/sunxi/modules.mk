@@ -385,3 +385,17 @@ define KernelPackage/clk-sun55i-ddr/description
 endef
 
 $(eval $(call KernelPackage,clk-sun55i-ddr))
+
+define KernelPackage/video-sun8i-di
+  TITLE:=Allwinner sun8i/sun55i deinterlace driver
+  KCONFIG:=CONFIG_VIDEO_SUN8I_DEINTERLACE
+  FILES:=$(LINUX_DIR)/drivers/media/platform/sunxi/sun8i-di/sun8i-di.ko
+  AUTOLOAD:=$(call AutoLoad,66,sun8i-di)
+  DEPENDS:=@TARGET_sunxi +kmod-video-videobuf2 +kmod-video-dma-contig +kmod-video-mem2mem
+endef
+
+define KernelPackage/video-sun8i-di/description
+  Allwinner deinterlace engine (sun8i-di, A523 compatible)
+endef
+
+$(eval $(call KernelPackage,video-sun8i-di))
