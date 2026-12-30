@@ -329,3 +329,17 @@ define KernelPackage/crypto-sun55i-ce/description
 endef
 
 $(eval $(call KernelPackage,crypto-sun55i-ce))
+
+define KernelPackage/mailbox-sun55i
+  TITLE:=Allwinner sun55i Message Box
+  KCONFIG:=CONFIG_MAILBOX_SUN55I
+  FILES:=$(LINUX_DIR)/drivers/mailbox/sun55i-msgbox.ko
+  AUTOLOAD:=$(call AutoLoad,55,sun55i-msgbox,1)
+  DEPENDS:=@TARGET_sunxi
+endef
+
+define KernelPackage/mailbox-sun55i/description
+  Allwinner sun55i (A523) message box driver
+endef
+
+$(eval $(call KernelPackage,mailbox-sun55i))
