@@ -32,7 +32,11 @@ jobs:
       - name: Seed config and install feeds
         run: |
           cp configs/cubie-a5e.config .config
-          nix run .# -- -c './scripts/feeds update -a && ./scripts/feeds install -a && make defconfig'
+          SEED_CMD='./scripts/feeds update -a && ./scripts/feeds install -a && make defconfig'
+          # The flake's FHS env uses bubblewrap; fall back to an explicit
+          # user namespace if unprivileged bwrap is unavailable on the runner.
+          nix run .# -- -c "$SEED_CMD" ||
+            unshare -r nix run .# -- -c "$SEED_CMD"
 
       - name: Build
         run: |
