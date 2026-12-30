@@ -1,6 +1,6 @@
 --- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
 +++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
-@@ -18,6 +18,10 @@
+@@ -19,6 +19,10 @@
  		ethernet2 = &sdio_wifi;
  		serial0 = &uart0;
  		serial1 = &uart1;
@@ -11,7 +11,7 @@
  	};
  
  	chosen {
-@@ -27,12 +31,11 @@
+@@ -58,12 +62,11 @@
  	leds {
  		compatible = "gpio-leds";
  

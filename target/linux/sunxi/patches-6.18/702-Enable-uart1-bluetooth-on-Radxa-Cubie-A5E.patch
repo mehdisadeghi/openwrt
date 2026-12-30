@@ -10,7 +10,7 @@ Signed-off-by: Juan Sanchez <juanesf91@gmail.com>
 
 --- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
 +++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
-@@ -17,6 +17,7 @@
+@@ -18,6 +18,7 @@
  		ethernet1 = &gmac1;
  		ethernet2 = &sdio_wifi;
  		serial0 = &uart0;
@@ -18,7 +18,7 @@ Signed-off-by: Juan Sanchez <juanesf91@gmail.com>
  	};
  
  	chosen {
-@@ -430,6 +431,14 @@
+@@ -436,6 +437,14 @@
  	status = "okay";
  };
  

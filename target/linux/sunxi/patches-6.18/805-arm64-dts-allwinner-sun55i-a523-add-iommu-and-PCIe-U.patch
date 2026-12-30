@@ -11,7 +11,7 @@ Signed-off-by: Marvin Wewer <mwewer37@proton.me>
 
 --- a/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
 +++ b/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
-@@ -12,6 +12,7 @@
+@@ -13,6 +13,7 @@
  #include <dt-bindings/power/allwinner,sun55i-a523-ppu.h>
  #include <dt-bindings/power/allwinner,sun55i-a523-pck-600.h>
  #include <dt-bindings/thermal/thermal.h>
@@ -19,7 +19,7 @@ Signed-off-by: Marvin Wewer <mwewer37@proton.me>
  
  / {
  	interrupt-parent = <&gic>;
-@@ -113,6 +114,17 @@
+@@ -138,6 +139,17 @@
  			     <GIC_PPI 10 IRQ_TYPE_LEVEL_HIGH>;
  	};
  
@@ -37,7 +37,7 @@ Signed-off-by: Marvin Wewer <mwewer37@proton.me>
  	soc {
  		compatible = "simple-bus";
  		#address-cells = <1>;
-@@ -901,6 +913,78 @@
+@@ -943,6 +955,78 @@
  			};
  		};
  
