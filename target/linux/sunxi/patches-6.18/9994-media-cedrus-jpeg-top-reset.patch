@@ -1,0 +1,96 @@
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
+@@ -128,8 +128,19 @@
+ /* VE TOP block: module select word at TOP+0x00, bit 5 = JPEG [V]. */
+ #define VE_TOP_BASE			0x000	/* [V] libVE group 0 / ve_plat_common.c */
+ #define VE_TOP_CTRL			(VE_TOP_BASE + 0x00) /* [V] "top reg 0x00" */
+-#define VE_TOP_CLR			(VE_TOP_BASE + 0x1c) /* [V] bit8/10 cleared for JPEG */
+-#define VE_TOP_SEL_JPEG		(0x1 << 5)	/* [V] libVE 0x3e2c orr #0x20 */
++#define VE_TOP_CLR			(VE_TOP_BASE + 0x1c) /* [V] bit9/11 cleared for JPEG */
++#define VE_TOP_CLR_JPEG		((1U << 9) | (1U << 11))	/* [V-lib] 0x2fc0 */
++#define VE_TOP_SEL_JPEG		(0x1 << 5)	/* [V] libVE 0x3e2c/0x42ec orr #0x20 */
++#define VE_TOP_SEL_NIBBLE	0xf	/* [V-lib] module-select low nibble */
++/* [V-lib] libVE VeReset JPEG paths: resetJpegDecoder pulses TOP+0x04
++ * bit16 (0x3320..0x333c) after writing the select nibble to 7 (0x41fc),
++ * and the decoder-reset path pulses TOP+0x2c bit0 (0x34d4..0x34ec)
++ * around the bit5 enable/disable (0x4270/0x4358).
++ */
++#define VE_TOP_RST			(VE_TOP_BASE + 0x04)
++#define VE_TOP_RST_JPEG		(0x1 << 16)
++#define VE_TOP_DEC_RST		(VE_TOP_BASE + 0x2c)
++#define VE_TOP_DEC_RST_BIT	(0x1 << 0)
+ 
+ /* JPEG max decoded size per A523 manual: 64 megapixel snapshot cap is
+  * for the encoder; decode side is bounded by the V4L2 format limits.
+@@ -272,6 +283,40 @@ static bool cedrus_jpeg_find_sos(const u
+ 	return false;
+ }
+ 
++/*
++ * Mirror of the vendor libVE JPEG reset/enable sequence:
++ *  - VeReset (0x31c0 path): select nibble <- 7 (0x41fc bfxil #7),
++ *    pulse TOP+0x04 bit16 (0x3320..0x333c), then setTopRegistersJpeg.
++ *  - VeReset (0x33e8 path): clear bit5, pulse TOP+0x2c bit0
++ *    (0x34d4..0x34ec), set bit5 (enableJpegDecoder 0x4270).
++ * Both pulses run before bit 5 is (re)asserted; on A523 bit 5 only
++ * sticks after them.
++ */
++static void cedrus_jpeg_top_reset(struct cedrus_dev *dev)
++{
++	u32 reg;
++
++	/* select nibble <- 7, as in the vendor reset path. */
++	reg = cedrus_read(dev, VE_TOP_CTRL);
++	cedrus_write(dev, VE_TOP_CTRL, (reg & ~VE_TOP_SEL_NIBBLE) | 0x7);
++
++	/* resetJpegDecoder: pulse TOP+0x04 bit16. [V-lib 0x3320..0x333c] */
++	reg = cedrus_read(dev, VE_TOP_RST);
++	cedrus_write(dev, VE_TOP_RST, reg | VE_TOP_RST_JPEG);
++	reg = cedrus_read(dev, VE_TOP_RST);
++	cedrus_write(dev, VE_TOP_RST, reg & ~VE_TOP_RST_JPEG);
++
++	/* decoder reset: pulse TOP+0x2c bit0. [V-lib 0x34d4..0x34ec] */
++	reg = cedrus_read(dev, VE_TOP_DEC_RST);
++	cedrus_write(dev, VE_TOP_DEC_RST, reg | VE_TOP_DEC_RST_BIT);
++	reg = cedrus_read(dev, VE_TOP_DEC_RST);
++	cedrus_write(dev, VE_TOP_DEC_RST, reg & ~VE_TOP_DEC_RST_BIT);
++
++	/* enableJpegDecoder: assert bit 5. [V-lib 0x42ec] */
++	reg = cedrus_read(dev, VE_TOP_CTRL);
++	cedrus_write(dev, VE_TOP_CTRL, reg | VE_TOP_SEL_JPEG);
++}
++
+ static int cedrus_jpeg_setup(struct cedrus_ctx *ctx, struct cedrus_run *run)
+ {
+ 	struct cedrus_dev *dev = ctx->dev;
+@@ -291,19 +336,27 @@ static int cedrus_jpeg_setup(struct cedr
+ 	if (!w || !h) return -EINVAL;
+ 
+ 	/*
+-	 * Vendor ordering (libVE setTopRegistersJpeg runs at decoder init,
++	 * Vendor ordering (libVE VeReset/VeEnableVe run at decoder init,
+ 	 * before libawmjpeg InitJpegHw/JpegHwDec touch DECJPEG): the TOP
+ 	 * module-select word (bit 5) is set BEFORE any DECJPEG register is
+ 	 * programmed. Program the block only after it is selected, in case
+ 	 * the DECJPEG register file sits behind the module-select gate.
++	 *
++	 * Hardware note: on A523 a bare "OR bit5" to TOP+0x00 does not
++	 * stick (readback c0200000: bits 30/31 read-only, bit 21 sticks,
++	 * bit 5 does not). The vendor reset paths pulse the TOP reset
++	 * bits first, so mirror that sequence here.
+ 	 */
++	cedrus_jpeg_top_reset(dev);
++
+ 	reg = cedrus_read(dev, VE_TOP_CTRL);
+ 	cedrus_write(dev, VE_TOP_CTRL,
+ 		     (reg & ~BIT(22)) | BIT(21) | VE_TOP_SEL_JPEG);
+ 
+-	/* setTopRegistersJpeg clears TOP+0x1c bits 8/10 before use. */
++	/* setTopRegistersJpeg clears TOP+0x1c bit 9 always and bit 11
++	 * for chip id 0x1619 (libVE 0x2fec/0x3010); clear both. */
+ 	reg = cedrus_read(dev, VE_TOP_CLR);
+-	cedrus_write(dev, VE_TOP_CLR, reg & ~((1U << 8) | (1U << 10)));
++	cedrus_write(dev, VE_TOP_CLR, reg & ~VE_TOP_CLR_JPEG);
+ 
+ 	/* Quant FIFO: luma table flagged 0x4000, then chroma. [V-lib] */
+ 	for (i = 0; i < 64; i++)
