@@ -270,3 +270,18 @@ define KernelPackage/drm-sun8i-dw-hdmi/description
 endef
 
 $(eval $(call KernelPackage,drm-sun8i-dw-hdmi))
+
+define KernelPackage/sound-soc-sunxi-i2s
+  TITLE:=Allwinner I2S Support
+  KCONFIG:=CONFIG_SND_SUN4I_I2S
+  FILES:=$(LINUX_DIR)/sound/soc/sunxi/sun4i-i2s.ko
+  AUTOLOAD:=$(call AutoLoad,65,sun4i-i2s)
+  DEPENDS:=@TARGET_sunxi +kmod-sound-soc-core
+  $(call AddDepends/sound)
+endef
+
+define KernelPackage/sound-soc-sunxi-i2s/description
+  Kernel support for Allwinner I2S controllers
+endef
+
+$(eval $(call KernelPackage,sound-soc-sunxi-i2s))
