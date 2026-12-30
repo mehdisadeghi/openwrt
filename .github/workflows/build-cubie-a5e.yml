@@ -1,0 +1,60 @@
+name: Build Cubie A5E image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: sunxi/cortexa53 radxa_cubie-a5e
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/nix-installer-action@v23
+
+      - name: Cache downloaded sources
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: cubie-a5e-dl-${{ runner.os }}-${{ hashFiles('feeds.conf.default', 'include/version.mk') }}
+          restore-keys: cubie-a5e-dl-${{ runner.os }}-
+
+      - name: Seed config and install feeds
+        run: |
+          cp configs/cubie-a5e.config .config
+          nix run .# -- -c './scripts/feeds update -a && ./scripts/feeds install -a && make defconfig'
+
+      - name: Build
+        run: |
+          BUILD_CMD='make -j"$(nproc)" TAR="tar --no-same-owner"'
+          # The flake's FHS env uses bubblewrap; fall back to an explicit
+          # user namespace if unprivileged bwrap is unavailable on the runner.
+          nix run .# -- -c "$BUILD_CMD" ||
+            unshare -r nix run .# -- -c "$BUILD_CMD"
+
+      - name: Checksum images
+        run: |
+          cd bin/targets/sunxi/cortexa53
+          sha256sum openwrt-sunxi-cortexa53-radxa_cubie-a5e-* \
+            *-ext4.img *initramfs* 2>/dev/null | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload images
+        uses: actions/upload-artifact@v4
+        with:
+          name: cubie-a5e-images
+          path: |
+            bin/targets/sunxi/cortexa53/openwrt-sunxi-cortexa53-radxa_cubie-a5e-*
+            bin/targets/sunxi/cortexa53/*-ext4.img
+            bin/targets/sunxi/cortexa53/*initramfs*
+          if-no-files-found: error
+          retention-days: 30
