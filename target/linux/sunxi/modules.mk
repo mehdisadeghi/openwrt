@@ -285,3 +285,18 @@ define KernelPackage/sound-soc-sunxi-i2s/description
 endef
 
 $(eval $(call KernelPackage,sound-soc-sunxi-i2s))
+
+define KernelPackage/sound-sun55i-a523-codec
+  TITLE:=Allwinner A523 On-chip Audio Codec
+  KCONFIG:=CONFIG_SND_SUN55I_A523_CODEC
+  FILES:=$(LINUX_DIR)/sound/soc/sunxi/sun55i-a523-codec.ko
+  AUTOLOAD:=$(call AutoLoad,66,sun55i-a523-codec,1)
+  DEPENDS:=@TARGET_sunxi +kmod-sound-soc-core
+  $(call AddDepends/sound)
+endef
+
+define KernelPackage/sound-sun55i-a523-codec/description
+  Allwinner A523 (sun55i) on-chip analog audio codec support
+endef
+
+$(eval $(call KernelPackage,sound-sun55i-a523-codec))
