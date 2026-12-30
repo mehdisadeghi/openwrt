@@ -1,0 +1,15 @@
+#!/bin/sh
+. /lib/functions.sh
+
+[ -c /dev/tty1 ] || exit 0
+
+case "$(board_name)" in
+radxa,cubie-a5e|\
+radxa,cubie-a5e-1gb)
+	grep -q '^tty1::' /etc/inittab || {
+		echo 'tty1::askfirst:/usr/libexec/login.sh' >> /etc/inittab
+		kill -HUP 1
+	}
+	;;
+esac
+exit 0

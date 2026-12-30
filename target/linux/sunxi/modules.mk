@@ -148,7 +148,7 @@ define KernelPackage/drm-sun4i
   SUBMENU:=$(VIDEO_MENU)
   TITLE:=Allwinner display engine DRM support
   DEPENDS:=@TARGET_sunxi video-support +kmod-drm-kms-helper \
-	+kmod-drm-dma-helper \
+	+kmod-drm-dma-helper +kmod-drm-client \
 	+PACKAGE_kmod-drm-sun8i-mixer:kmod-drm-sun8i-tcon-top
   KCONFIG:=CONFIG_DRM_SUN4I
   FILES:= \
@@ -399,3 +399,18 @@ define KernelPackage/video-sun8i-di/description
 endef
 
 $(eval $(call KernelPackage,video-sun8i-di))
+
+define KernelPackage/drm-client
+  SUBMENU:=$(VIDEO_MENU)
+  TITLE:=DRM client library (fbdev client)
+  DEPENDS:=@TARGET_sunxi +kmod-drm +kmod-drm-kms-helper
+  KCONFIG:=CONFIG_DRM_CLIENT_LIB
+  FILES:=$(LINUX_DIR)/drivers/gpu/drm/clients/drm_client_lib.ko
+  AUTOLOAD:=$(call AutoLoad,06,drm_client_lib)
+endef
+
+define KernelPackage/drm-client/description
+  DRM client library used by fbdev emulation on sunxi DRM drivers.
+endef
+
+$(eval $(call KernelPackage,drm-client))
