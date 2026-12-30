@@ -1,0 +1,48 @@
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
+@@ -132,6 +132,10 @@
+ #define VE_TOP_CLR_JPEG		((1U << 9) | (1U << 11))	/* [V-lib] 0x2fc0 */
+ #define VE_TOP_SEL_JPEG		(0x1 << 5)	/* [V] libVE 0x3e2c/0x42ec orr #0x20 */
+ #define VE_TOP_SEL_NIBBLE	0xf	/* [V-lib] module-select low nibble */
++/* Values captured from the vendor 5.15 stack's InitializeVideoDecoder
++ * (MJPEG) via /dev/cedar_dev mmap on the vendor image. */
++#define VE_VENDOR_CTRL		0xc0130407u
++#define VE_VENDOR_MODE		0x00000300u
+ /* [V-lib] libVE VeReset JPEG paths: resetJpegDecoder pulses TOP+0x04
+  * bit16 (0x3320..0x333c) after writing the select nibble to 7 (0x41fc),
+  * and the decoder-reset path pulses TOP+0x2c bit0 (0x34d4..0x34ec)
+@@ -312,9 +316,15 @@ static void cedrus_jpeg_top_reset(struct
+ 	reg = cedrus_read(dev, VE_TOP_DEC_RST);
+ 	cedrus_write(dev, VE_TOP_DEC_RST, reg & ~VE_TOP_DEC_RST_BIT);
+ 
+-	/* enableJpegDecoder: assert bit 5. [V-lib 0x42ec] */
+-	reg = cedrus_read(dev, VE_TOP_CTRL);
+-	cedrus_write(dev, VE_TOP_CTRL, reg | VE_TOP_SEL_JPEG);
++	/* Vendor InitializeVideoDecoder top image captured from vendor image. */
++	cedrus_write(dev, VE_TOP_CTRL, VE_VENDOR_CTRL);
++	cedrus_write(dev, VE_TOP_RST, VE_VENDOR_MODE);
++	cedrus_write(dev, VE_TOP_BASE + 0x1c, 0x00010000);
++	cedrus_write(dev, 0x030, 0x00000200);
++	cedrus_write(dev, 0x040, 0x0000000f);
++	cedrus_write(dev, 0x080, 0x00001c55);
++	cedrus_write(dev, 0x084, 0x000fffff);
++	cedrus_write(dev, 0x088, 0x00008000);
+ }
+ 
+ static int cedrus_jpeg_setup(struct cedrus_ctx *ctx, struct cedrus_run *run)
+@@ -349,15 +359,6 @@ static int cedrus_jpeg_setup(struct cedr
+ 	 */
+ 	cedrus_jpeg_top_reset(dev);
+ 
+-	reg = cedrus_read(dev, VE_TOP_CTRL);
+-	cedrus_write(dev, VE_TOP_CTRL,
+-		     (reg & ~BIT(22)) | BIT(21) | VE_TOP_SEL_JPEG);
+-
+-	/* setTopRegistersJpeg clears TOP+0x1c bit 9 always and bit 11
+-	 * for chip id 0x1619 (libVE 0x2fec/0x3010); clear both. */
+-	reg = cedrus_read(dev, VE_TOP_CLR);
+-	cedrus_write(dev, VE_TOP_CLR, reg & ~VE_TOP_CLR_JPEG);
+-
+ 	/* Quant FIFO: luma table flagged 0x4000, then chroma. [V-lib] */
+ 	for (i = 0; i < 64; i++)
+ 		cedrus_write(dev, VE_JPEG_QTBL_FIFO,
