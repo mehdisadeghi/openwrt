@@ -1,0 +1,15 @@
+--- a/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_jpeg.c
++++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_jpeg.c
+@@ -314,10 +314,10 @@ static unsigned int jpeg_build_header(u8
+ 	*p++ = (sampling_h << 4) | sampling_v;
+ 	*p++ = 0;
+ 	*p++ = 2;			/* Cb: id 2 */
+-	*p++ = 1;
++	*p++ = 0x11;
+ 	*p++ = 1;
+ 	*p++ = 3;			/* Cr: id 3 */
+-	*p++ = 1;
++	*p++ = 0x11;
+ 	*p++ = 1;
+ 
+ 	/* DHT luma DC (0x00) + AC (0x10) */
