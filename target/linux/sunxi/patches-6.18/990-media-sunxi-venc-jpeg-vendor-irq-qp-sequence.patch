@@ -1,0 +1,65 @@
+--- a/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_jpeg.c
++++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_jpeg.c
+@@ -74,6 +74,20 @@ extern struct semaphore sunxi_ve_sem;
+ #define VE_JPEG_TRIGGER		0xb18
+ #define VE_JPEG_TRIGGER_PREP		0x00010000
+ #define VE_JPEG_TRIGGER_START		0x00010008
++/*
++ * Vendor INT_CTRL mask is 0xf (bits 0..3); encode-done is bit 0 and the
++ * two error bits are 1/2. INT_STA is w1c with 0x7. The HW bit-writer
++ * (used by the vendor to emit the JPEG marker header) is armed with
++ * trigger 0x10001|8<<8 = 0x10801 writing one byte to 0xb20, and
++ * completes on INT_STA bit 9.
++ */
++#define VE_JPEG_INT_MASK		0xf
++#define VE_JPEG_INT_FIRED		0x7
++#define VE_JPEG_INT_BITWR_DONE		0x200
++#define VE_JPEG_TRIGGER_BITWR		0x00010801
++#define VE_JPEG_BITWRITER		0xb20
++#define VE_JPEG_QP_CTRL			0xb04
++#define VE_JPEG_QP2			0xb08
+ #define VE_JPEG_VLE_ADDR		0xb80
+ #define VE_JPEG_VLE_END		0xb84
+ #define VE_JPEG_VLE_OFFSET		0xb88
+@@ -454,13 +468,27 @@ static int sunxi_venc_jpeg_encode(struct
+ 	writel((ctx->dst_fmt.sizeimage - hdr_len) * 8,
+ 	       dev->base + VE_JPEG_VLE_MAX);
+ 
+-	writel(0x80000000u | 0x40000u | (0x400 / lq[0]) |
+-	       ((0x400 / cq[0]) << 16), dev->base + 0xb04);
+-	writel(0x518, dev->base + 0xb08);
++	/*
++	 * QP control word (vendor JpegEncMainFrame+0x950): bit31|bit30 set,
++	 * chroma scale (0x400/q, 11 bits) at bits 16..26, luma scale at
++	 * bits 0..10. The old 0x40000 (bit 18) was wrong.
++	 */
++	writel(0xc0000000u |
++	       (((0x400 / cq[0]) & 0x7ff) << 16) |
++	       ((0x400 / lq[0]) & 0x7ff), dev->base + VE_JPEG_QP_CTRL);
++
++	/* Secondary QP word: vendor selects by quality tier. */
++	if (ctx->params.quality > 79)
++		writel(0xc0000000u, dev->base + VE_JPEG_QP2);
++	else if (ctx->params.quality > 69)
++		writel(0x50cu, dev->base + VE_JPEG_QP2);
++	else
++		writel(0x518u, dev->base + VE_JPEG_QP2);
+ 
+-	writel(readl(dev->base + VE_JPEG_INT_CTRL) | 0x86,
++	/* Done-interrupt enable (vendor mask 0xf, done = bit 0), w1c status. */
++	writel(readl(dev->base + VE_JPEG_INT_CTRL) | VE_JPEG_INT_MASK,
+ 	       dev->base + VE_JPEG_INT_CTRL);
+-	writel(readl(dev->base + VE_JPEG_INT_STA) | 0x1ff,
++	writel(readl(dev->base + VE_JPEG_INT_STA) | VE_JPEG_INT_FIRED,
+ 	       dev->base + VE_JPEG_INT_STA);
+ 	writel(VE_JPEG_TRIGGER_PREP, dev->base + VE_JPEG_TRIGGER);
+ 
+@@ -471,7 +499,7 @@ static int sunxi_venc_jpeg_encode(struct
+ 	if (!wait_for_completion_timeout(&sunxi_venc_done,
+ 					 msecs_to_jiffies(SUNXI_VENC_JPEG_WAIT_TIMEOUT_MS))) {
+ 		atomic_set(&cedrus_enc_inflight, 0);
+-		writel(~0u, dev->base + VE_JPEG_INT_STA);
++		writel(VE_JPEG_INT_FIRED, dev->base + VE_JPEG_INT_STA);
+ 		dev_err(dev->dev, "jpeg encode timeout, AVC_STATUS=0x%08x\n",
+ 			readl(dev->base + VE_JPEG_INT_STA));
+ 		return -ETIMEDOUT;

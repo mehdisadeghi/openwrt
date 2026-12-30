@@ -1,0 +1,258 @@
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
+@@ -12,9 +12,9 @@
+  *     (vendor BSP ve_plat_sun55iw6.h: VE_REG_DECJPEG_BASE 0x0e00).
+  *   - JPEG interrupt routing: the VE TOP block (base 0x0800) holds a
+  *     module-select word at TOP+0x00 ("top reg 0x00" in libve logs);
+- *     bit 5 (0x20) of that word selects the JPEG path. The vendor
+- *     ve_irq_work() in ve_plat_sun55iw6.c checks modual_sel & 0x20 and
+- *     then services the JPEG block.
++ *     bit 5 (0x20) of that word selects the JPEG path. Confirmed in
++ *     libVE.so setTopRegistersJpeg(): "orr w0, w0, #0x20" on the
++ *     group-0 register (0x3e2c), cleared on the disable path.
+  *   - JPEG IRQ registers, from the same vendor handler:
+  *       INT_STATUS = DECJPEG + 0x1c
+  *       INT_CTRL   = DECJPEG + 0x14, enable mask 0x38 (bits 3..5),
+@@ -26,11 +26,62 @@
+  *     decoder group distinct from the MPEG1/2/4 group.
+  *   - A523 User Manual ch. 5.4 lists JPEG decode among the VE codecs.
+  *
+- * Everything below marked [U] is UNVERIFIED: the DECJPEG internal
+- * register offsets are not documented in any local source (manual has
+- * no register chapter for VE, the BSP only touches the two IRQ
+- * registers). They follow the CEDAR-family convention and must be
+- * confirmed on hardware before trusting decode results. See README.
++ * Vendor-library verification (this revision)
++ * -------------------------------------------
++ * Every register below marked [V-lib] is now verified against the
++ * disassembly of the salvaged Radxa vendor stack
++ * (libawmjpeg.so: InitJpegHw @0x6458, JpegHwDec @0x6b0c,
++ * FillJpegHuffmanTable @0x5b0c, SetJpegFormat @0x5838, irq helpers
++ * @0x5780/@0x57dc; libVE.so: setTopRegistersJpeg @0x2fc0).
++ * Disassembly dumps: dis/libawmjpeg.txt, dis/libVE.txt.
++ *
++ * Register writes performed by the vendor decoder, in order:
++ *
++ *   0x80  QTBL_FIFO   luma:  0x4000 | (i << 8) | q_luma[i],  i=0..63
++ *                     chroma:        (i << 8) | q_chroma[i], i=0..63
++ *                     [V-lib InitJpegHw 0x64f4/0x6574]
++ *   0xe0  HUFF_CTRL   0 (then 512 x u32 to 0xe4)
++ *                     [V-lib FillJpegHuffmanTable 0x5b50/0x5b7c]
++ *   0xe4  HUFF_FIFO   512 words, default Annex-K tables when no DHT
++ *   0xcc  OUT_LUMA    luma plane DMA address      [V-lib 0x65f4]
++ *   0xd0  OUT_CHROMA  chroma plane DMA address    [V-lib 0x6614]
++ *   0xb8  PIC_SIZE    ((rows-1) << 16) | (cols-1)
++ *                     cols = ceil(W / (8*max_h)), rows = ceil(H / (8*max_v))
++ *                     where max_h/max_v are the max component sampling
++ *                     factors (SetJpegFormat stores them at ctx+172/176;
++ *                     InitJpegHw shifts them left by 3).
++ *                     [V-lib 0x6648..0x66d4]
++ *   0xc0  CTRL/DRI    ctx_dri | (grayscale << 31)
++ *                     [V-lib 0x6478..0x64a0; grayscale flag = single
++ *                     component, JpegGetSof 0x3b18]
++ *   0xd4  OUT_FLAGS   ((cfg116 | (cfg120 << 2)) << 8), both config
++ *                     fields default 0 in the vendor stack
++ *                     [V-lib 0x66dc..0x6718]
++ *   0x34  VLD_END     physical address of (bitstream start + len - 1)
++ *                     [V-lib InitJpegHw 0x6720..0x6764]
++ *   0x14  INT_CTRL    0x180 (decode control bits 7/8; +0x40000 when
++ *                     the frame buffer exceeds 0x1638 and the format
++ *                     is 4:2:0), then |= 0x7c (irq enable)
++ *                     [V-lib JpegHwDec 0x6bd4, helper 0x57b4]
++ *   0x2c  VLD_OFFSET  (scan_start - buf_start) * 8   [V-lib 0x6fc4]
++ *   0x30  VLD_LEN     scan_len * 8                   [V-lib 0x6fe8]
++ *   0x28  VLD_ADDR    0x70000000 | (pa & 0xfffffff0) | (pa >> 28)
++ *                     [V-lib 0x7014..0x7048]
++ *   0x18  TRIGGER     byte0 = 0x0e (start), byte3 = (chroma_fmt << 3) | 3
++ *                     [V-lib 0x7058 strb #0xe; InitJpegHw 0x64c8 strb]
++ *   0x1c  INT_STATUS  clear by writing 0xf            [V-lib 0x5810]
++ *
++ * Chroma-format encoding (trigger byte 3, bits 6:3) from SetJpegFormat:
++ *   0 = 2h x 2v (4:2:0/4:2:2 family)   1 = 4h x 1v   2 = 2h x 1v
++ *   3 = 1h x 1v (4:4:4)                4 = 1h x 2v   5 = grey/other
++ *   6 = other.  [V-lib SetJpegFormat 0x5934..0x5af4]
++ *
++ * Registers 0xc4/0xc8/0xe8/0xec/0xf0 are NOT touched by libawmjpeg;
++ * they belong to the separate "mjpegplus" IP block driven by
++ * libawmjpegplus.so (uMjpegPlusRegisterBaseAddr) and are not part of
++ * this DECJPEG block.
++ *
++ * Everything below marked [U] is still UNVERIFIED on hardware.
+  */
+ 
+ #include <linux/platform_device.h>
+@@ -43,8 +94,8 @@
+ 
+ /* ------------------------------------------------------------------ */
+ /* Register map: DECJPEG block (base 0x0e00 from VE base)              */
+-/* [V] verified from vendor BSP / libve. [U] UNVERIFIED, CEDAR-family  */
+-/* convention — confirm on hardware (see README).                      */
++/* [V] vendor BSP / libve. [V-lib] vendor libawmjpeg disassembly.      */
++/* [U] UNVERIFIED — confirm on hardware (see TEST-PLAN.md).            */
+ /* ------------------------------------------------------------------ */
+ 
+ #define VE_JPEG_BASE			0xe00	/* [V] ve_plat_sun55iw6.h */
+@@ -55,9 +106,10 @@
+ #define VE_JPEG_VLD_ADDR		(VE_JPEG_BASE + 0x28)
+ #define VE_JPEG_VLD_OFFSET		(VE_JPEG_BASE + 0x2c)
+ #define VE_JPEG_VLD_LEN			(VE_JPEG_BASE + 0x30)
++#define VE_JPEG_VLD_END			(VE_JPEG_BASE + 0x34)	/* [V-lib] */
+ #define VE_JPEG_QTBL_FIFO		(VE_JPEG_BASE + 0x80)
+ #define VE_JPEG_PIC_SIZE		(VE_JPEG_BASE + 0xb8)
+-#define VE_JPEG_DRI			(VE_JPEG_BASE + 0xc0)
++#define VE_JPEG_CTRL_DRI		(VE_JPEG_BASE + 0xc0)	/* [V-lib] */
+ #define VE_JPEG_OUT_LUMA		(VE_JPEG_BASE + 0xcc)
+ #define VE_JPEG_OUT_CHROMA		(VE_JPEG_BASE + 0xd0)
+ #define VE_JPEG_OUT_FLAGS		(VE_JPEG_BASE + 0xd4)
+@@ -65,14 +117,17 @@
+ #define VE_JPEG_HUFF_FIFO		(VE_JPEG_BASE + 0xe4)
+ #define VE_JPEG_INT_MASK		0x7c
+ #define VE_JPEG_INT_FIRED		0x07
+-#define VE_JPEG_TRIGGER_JPEG		0x03
+-#define VE_JPEG_TRIGGER_VLD		0x0e
++#define VE_JPEG_CTRL_BITS		0x180	/* [V-lib] decode ctrl bits 7/8 */
++#define VE_JPEG_CTRL_BIG420		0x40000	/* [V-lib] buf > 0x1638 + 4:2:0 */
++#define VE_JPEG_TRIGGER_JPEG		0x03	/* [V-lib] trigger byte3 low */
++#define VE_JPEG_TRIGGER_VLD		0x0e	/* [V-lib] trigger byte0 */
+ #define VE_JPEG_VLD_FLAGS		0x70000000
++#define VE_JPEG_C0_GRAY			(1U << 31)	/* [V-lib] grey select */
+ 
+ /* VE TOP block: module select word at TOP+0x00, bit 5 = JPEG [V]. */
+ #define VE_TOP_BASE			0x800	/* [V] ve_plat_sun55iw6.h */
+ #define VE_TOP_CTRL			(VE_TOP_BASE + 0x00) /* [V] "top reg 0x00" */
+-#define VE_TOP_SEL_JPEG		(0x1 << 5)	/* [V] modual_sel & 0x20 */
++#define VE_TOP_SEL_JPEG		(0x1 << 5)	/* [V] libVE 0x3e2c orr #0x20 */
+ 
+ /* JPEG max decoded size per A523 manual: 64 megapixel snapshot cap is
+  * for the encoder; decode side is bounded by the V4L2 format limits.
+@@ -162,11 +217,16 @@ static const u32 cedrus_jpeg_default_huf
+ 
+ static u16 cedrus_be16(const u8 *p) { return (p[0] << 8) | p[1]; }
+ 
++/*
++ * Locate SOS and parse SOF0/1/2. Returns the chroma-format code used by
++ * the vendor trigger (SetJpegFormat encoding) plus the maximum component
++ * sampling factors, which set the MCU block size (8*max_h x 8*max_v).
++ */
+ static bool cedrus_jpeg_find_sos(const u8 *b, u32 len, u32 *off, u32 *slen,
+-				 u16 *w, u16 *h, u8 *fmt)
++				 u16 *w, u16 *h, u8 *fmt, u8 *maxh, u8 *maxv)
+ {
+ 	u32 i = 2;
+-	*w = 0; *h = 0; *fmt = 0;
++	*w = 0; *h = 0; *fmt = 0; *maxh = 1; *maxv = 1;
+ 	while (i + 3 < len) {
+ 		u8 m; u32 l;
+ 		if (b[i] != 0xff) { i++; continue; }
+@@ -178,11 +238,27 @@ static bool cedrus_jpeg_find_sos(const u
+ 		l = cedrus_be16(b + i);
+ 		if (l < 2 || i + l > len) return false;
+ 		if ((m == 0xc0 || m == 0xc1 || m == 0xc2) && l >= 9) {
++			u8 ncomp = b[i + 7], k;
+ 			*h = cedrus_be16(b + i + 3);
+ 			*w = cedrus_be16(b + i + 5);
+-			*fmt = (b[i + 9] >> 4) == 2 && (b[i + 9] & 0xf) == 2 ? 0 :
+-			       (b[i + 9] >> 4) == 2 ? 2 :
+-			       (b[i + 9] >> 4) == 1 && (b[i + 9] & 0xf) == 2 ? 4 : 3;
++			for (k = 0; k < ncomp && i + 9 + 2 * k < len; k++) {
++				u8 hv = b[i + 9 + 2 * k];
++				*maxh = max(*maxh, hv >> 4);
++				*maxv = max(*maxv, hv & 0xf);
++			}
++			/* Vendor SetJpegFormat encoding, driven by the first
++			 * component's sampling factor:
++			 * 0=2h2v 1=4h1v 2=2h1v 3=1h1v 4=1h2v 5/6=other.
++			 */
++			if (ncomp == 1)
++				*fmt = 5;
++			switch (b[i + 9]) {
++			case 0x22: *fmt = 0; break;
++			case 0x41: *fmt = 1; break;
++			case 0x21: *fmt = 2; break;
++			case 0x11: *fmt = 3; break;
++			case 0x12: *fmt = 4; break;
++			}
+ 		}
+ 		if (m == 0xda) {
+ 			*off = i + l;
+@@ -201,32 +277,38 @@ static int cedrus_jpeg_setup(struct cedr
+ 	const u8 *buf = vb2_plane_vaddr(src, 0);
+ 	u32 len = vb2_get_plane_payload(src, 0);
+ 	dma_addr_t bs, out_y, out_c;
+-	u16 w, h; u8 fmt;
++	u16 w, h; u8 fmt, maxh, maxv;
+ 	u32 off, slen, cols, rows, reg;
+ 	unsigned int i;
+ 
+ 	if (!buf || len < 4)
+ 		return -EINVAL;
+-	if (!cedrus_jpeg_find_sos(buf, len, &off, &slen, &w, &h, &fmt))
++	if (!cedrus_jpeg_find_sos(buf, len, &off, &slen, &w, &h, &fmt,
++				  &maxh, &maxv))
+ 		return -EINVAL;
+ 	if (!w || !h) return -EINVAL;
+ 
++	/* Quant FIFO: luma table flagged 0x4000, then chroma. [V-lib] */
+ 	for (i = 0; i < 64; i++)
+ 		cedrus_write(dev, VE_JPEG_QTBL_FIFO,
+ 			     0x4000 | (i << 8) | cedrus_jpeg_qt_luma[i]);
+ 	for (i = 0; i < 64; i++)
+ 		cedrus_write(dev, VE_JPEG_QTBL_FIFO,
+ 			     (i << 8) | cedrus_jpeg_qt_chroma[i]);
++	/* Huffman: ctrl 0 then 512 words. [V-lib] */
+ 	cedrus_write(dev, VE_JPEG_HUFF_CTRL, 0);
+ 	for (i = 0; i < ARRAY_SIZE(cedrus_jpeg_default_huffman); i++)
+ 		cedrus_write(dev, VE_JPEG_HUFF_FIFO,
+ 			     cedrus_jpeg_default_huffman[i]);
+ 
+-	cols = DIV_ROUND_UP(w, fmt == 0 ? 16 : 16);
+-	rows = DIV_ROUND_UP(h, fmt == 0 ? 16 : 16);
++	/* MCU block is 8*max_h x 8*max_v, not a fixed 16x16. [V-lib] */
++	cols = DIV_ROUND_UP(w, maxh << 3);
++	rows = DIV_ROUND_UP(h, maxv << 3);
+ 	reg = (((rows - 1) & 0xffff) << 16) | ((cols - 1) & 0xffff);
+ 	cedrus_write(dev, VE_JPEG_PIC_SIZE, reg);
+-	cedrus_write(dev, VE_JPEG_DRI, 0);
++	/* 0xc0: grey select in bit 31. [V-lib] */
++	cedrus_write(dev, VE_JPEG_CTRL_DRI,
++		     fmt == 5 ? VE_JPEG_C0_GRAY : 0);
+ 
+ 	bs = vb2_dma_contig_plane_dma_addr(src, 0);
+ 	out_y = cedrus_buf_addr(&run->dst->vb2_buf, &ctx->dst_fmt, 0);
+@@ -234,12 +316,16 @@ static int cedrus_jpeg_setup(struct cedr
+ 	cedrus_write(dev, VE_JPEG_OUT_LUMA, lower_32_bits(out_y));
+ 	cedrus_write(dev, VE_JPEG_OUT_CHROMA, lower_32_bits(out_c));
+ 	cedrus_write(dev, VE_JPEG_OUT_FLAGS, 0);
++	/* VLD_ADDR: keep bits 4..31 of the PA, mirror bits 28..31 into 0..3,
++	 * flag 0x7. [V-lib] */
+ 	reg = VE_JPEG_VLD_FLAGS |
+-	      (lower_32_bits(bs) & GENMASK(27, 4)) |
+-	      ((lower_32_bits(bs) >> 28) & GENMASK(3, 0));
++	      (lower_32_bits(bs) & 0xfffffff0) |
++	      (lower_32_bits(bs) >> 28);
+ 	cedrus_write(dev, VE_JPEG_VLD_ADDR, reg);
+ 	cedrus_write(dev, VE_JPEG_VLD_OFFSET, off * 8);
+ 	cedrus_write(dev, VE_JPEG_VLD_LEN, slen * 8);
++	/* VLD_END: PA of the last bitstream byte. [V-lib] */
++	cedrus_write(dev, VE_JPEG_VLD_END, lower_32_bits(bs + len - 1));
+ 	cedrus_write(dev, VE_JPEG_INT_STATUS, 0xf);
+ 	cedrus_write(dev, VE_JPEG_INT_CTRL, VE_JPEG_INT_MASK);
+ 	ctx->jpeg_chroma_fmt = fmt;
+@@ -252,7 +338,9 @@ static void cedrus_jpeg_trigger(struct c
+ 	u32 reg = cedrus_read(dev, VE_TOP_CTRL);
+ 
+ 	cedrus_write(dev, VE_TOP_CTRL, reg | VE_TOP_SEL_JPEG);
+-	cedrus_write(dev, VE_JPEG_INT_CTRL, VE_JPEG_INT_MASK);
++	/* 0x14 = decode control bits 7/8 plus irq enables. [V-lib] */
++	cedrus_write(dev, VE_JPEG_INT_CTRL,
++		     VE_JPEG_CTRL_BITS | VE_JPEG_INT_MASK);
+ 	reg = ((VE_JPEG_TRIGGER_JPEG | (ctx->jpeg_chroma_fmt << 3)) << 24) |
+ 	      VE_JPEG_TRIGGER_VLD;
+ 	cedrus_write(dev, VE_JPEG_TRIGGER, reg);
+@@ -292,4 +380,4 @@ struct cedrus_dec_ops cedrus_dec_ops_jpe
+ 	.setup		= cedrus_jpeg_setup,
+ 	.stop		= cedrus_jpeg_stop,
+ 	.trigger	= cedrus_jpeg_trigger,
+-};
++};
+\ No newline at end of file
