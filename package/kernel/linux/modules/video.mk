@@ -375,6 +375,23 @@ endef
 $(eval $(call KernelPackage,drm-buddy))
 
 
+define KernelPackage/drm-client-lib
+  SUBMENU:=$(VIDEO_MENU)
+  HIDDEN:=1
+  TITLE:=DRM client library
+  DEPENDS:=video-support +kmod-drm +kmod-drm-kms-helper
+  KCONFIG:=CONFIG_DRM_CLIENT_LIB
+  FILES:=$(LINUX_DIR)/drivers/gpu/drm/clients/drm_client_lib.ko
+  AUTOLOAD:=$(call AutoProbe,drm_client_lib)
+endef
+
+define KernelPackage/drm-client-lib/description
+  DRM client library used by the in-kernel DRM clients.
+endef
+
+$(eval $(call KernelPackage,drm-client-lib))
+
+
 define KernelPackage/drm-display-helper
   SUBMENU:=$(VIDEO_MENU)
   TITLE:=DRM helpers for display adapters drivers
@@ -445,7 +462,7 @@ define KernelPackage/drm-mipi-dbi
   SUBMENU:=$(VIDEO_MENU)
   HIDDEN:=1
   TITLE:=MIPI DBI helpers
-  DEPENDS:=video-support +kmod-backlight +kmod-drm-kms-helper
+  DEPENDS:=video-support +kmod-backlight +kmod-drm-kms-helper +kmod-drm-client-lib
   KCONFIG:=CONFIG_DRM_MIPI_DBI
   FILES:=$(LINUX_DIR)/drivers/gpu/drm/drm_mipi_dbi.ko
   AUTOLOAD:=$(call AutoProbe,drm_mipi_dbi)
@@ -794,6 +811,25 @@ define KernelPackage/drm-panfrost/description
 endef
 
 $(eval $(call KernelPackage,drm-panfrost))
+
+define KernelPackage/drm-virtio-gpu
+  SUBMENU:=$(VIDEO_MENU)
+  TITLE:=Virtio GPU DRM support
+  DEPENDS:=video-support +kmod-drm +kmod-drm-kms-helper +kmod-drm-shmem-helper +kmod-drm-client-lib
+  KCONFIG:=CONFIG_DRM_VIRTIO_GPU \
+	CONFIG_VIRTIO_DMA_SHARED_BUFFER
+  FILES:= \
+	$(LINUX_DIR)/drivers/virtio/virtio_dma_buf.ko \
+	$(LINUX_DIR)/drivers/gpu/drm/virtio/virtio-gpu.ko
+  AUTOLOAD:=$(call AutoProbe,virtio_dma_buf virtio-gpu)
+endef
+
+define KernelPackage/drm-virtio-gpu/description
+  Direct Rendering Manager (DRM) support for virtio GPU devices
+  (QEMU -device virtio-gpu-* and similar virtualized GPUs).
+endef
+
+$(eval $(call KernelPackage,drm-virtio-gpu))
 
 
 define KernelPackage/drm-panthor
