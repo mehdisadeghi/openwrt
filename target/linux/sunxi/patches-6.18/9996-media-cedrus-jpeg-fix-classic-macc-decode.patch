@@ -1,0 +1,754 @@
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
+@@ -1,87 +1,56 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+- * Cedrus VPU driver — JPEG decoder (sun55i: A523/T527 DECJPEG block)
+- *
+- * Copyright (C) 2026 Basalt video-driver lanes
++ * Cedrus VPU driver — JPEG decoder (sun55i: A523/T527, MACC JPEG)
+  *
+  * Hardware evidence
+  * -----------------
+- * The sun55i Video Engine exposes JPEG decode as a dedicated block:
+- *
+- *   - DECJPEG block base: 0x0e00 from the VE base
+- *     (vendor BSP ve_plat_sun55iw6.h: VE_REG_DECJPEG_BASE 0x0e00).
+- *   - JPEG interrupt routing: the VE TOP block (base 0x0800) holds a
+- *     module-select word at TOP+0x00 ("top reg 0x00" in libve logs);
+- *     bit 5 (0x20) of that word selects the JPEG path. Confirmed in
+- *     libVE.so setTopRegistersJpeg(): "orr w0, w0, #0x20" on the
+- *     group-0 register (0x3e2c), cleared on the disable path.
+- *   - JPEG IRQ registers, from the same vendor handler:
+- *       INT_STATUS = DECJPEG + 0x1c
+- *       INT_CTRL   = DECJPEG + 0x14, enable mask 0x38 (bits 3..5),
+- *       fired when (status & 0x7) && enable.
+- *   - libve (prebuilt, RISC-V) exports enableJpegDecoder,
+- *     disableJpegDecoder, lockJpegDecoder and setTopRegistersJpeg, and
+- *     its group table names group 6 "DEC/JPEG" (veInterface.h:
+- *     REG_GROUP_JPEG_DECODER = 6), confirming a standalone JPEG
+- *     decoder group distinct from the MPEG1/2/4 group.
+- *   - A523 User Manual ch. 5.4 lists JPEG decode among the VE codecs.
+- *
+- * Vendor-library verification (this revision)
+- * -------------------------------------------
+- * Every register below marked [V-lib] is now verified against the
+- * disassembly of the salvaged Radxa vendor stack
+- * (libawmjpeg.so: InitJpegHw @0x6458, JpegHwDec @0x6b0c,
+- * FillJpegHuffmanTable @0x5b0c, SetJpegFormat @0x5838, irq helpers
+- * @0x5780/@0x57dc; libVE.so: setTopRegistersJpeg @0x2fc0).
+- * Disassembly dumps: dis/libawmjpeg.txt, dis/libVE.txt.
++ * JPEG decode runs on the classic MACC decoder inside the VE DEC_MPEG
++ * block at VE+0x100 (libVE group 1, "DEC/MPEG 1/2/4"), the same block
++ * used for MPEG-1/2/4.  The separate DEC/JPEG block at VE+0xe00
++ * (libVE group 6) is not usable on T527: the sun55iw3 BSP compiles
++ * out its IRQ branch (ve_plat_common.c), its registers read back zero
++ * and TOP+0x00 bit 5 never sticks.  The salvaged Radxa vendor
++ * libawmjpeg.so also requests register group 1 from libVE.
+  *
+- * Register writes performed by the vendor decoder, in order:
++ * Register layout below verified against the vendor library
++ * disassembly (libawmjpeg.so: InitJpegHw @0x6458, JpegHwDec @0x6b0c,
++ * FillJpegHuffmanTable @0x5b0c, SetJpegFormat @0x5838; disassembly
++ * dump: dis/libawmjpeg.txt).
+  *
+- *   0x80  QTBL_FIFO   luma:  0x4000 | (i << 8) | q_luma[i],  i=0..63
+- *                     chroma:        (i << 8) | q_chroma[i], i=0..63
+- *                     [V-lib InitJpegHw 0x64f4/0x6574]
+- *   0xe0  HUFF_CTRL   0 (then 512 x u32 to 0xe4)
+- *                     [V-lib FillJpegHuffmanTable 0x5b50/0x5b7c]
+- *   0xe4  HUFF_FIFO   512 words, default Annex-K tables when no DHT
+- *   0xcc  OUT_LUMA    luma plane DMA address      [V-lib 0x65f4]
+- *   0xd0  OUT_CHROMA  chroma plane DMA address    [V-lib 0x6614]
+- *   0xb8  PIC_SIZE    ((rows-1) << 16) | (cols-1)
+- *                     cols = ceil(W / (8*max_h)), rows = ceil(H / (8*max_v))
+- *                     where max_h/max_v are the max component sampling
+- *                     factors (SetJpegFormat stores them at ctx+172/176;
+- *                     InitJpegHw shifts them left by 3).
+- *                     [V-lib 0x6648..0x66d4]
+- *   0xc0  CTRL/DRI    ctx_dri | (grayscale << 31)
+- *                     [V-lib 0x6478..0x64a0; grayscale flag = single
+- *                     component, JpegGetSof 0x3b18]
+- *   0xd4  OUT_FLAGS   ((cfg116 | (cfg120 << 2)) << 8), both config
+- *                     fields default 0 in the vendor stack
+- *                     [V-lib 0x66dc..0x6718]
+- *   0x34  VLD_END     physical address of (bitstream start + len - 1)
+- *                     [V-lib InitJpegHw 0x6720..0x6764]
+- *   0x14  INT_CTRL    0x180 (decode control bits 7/8; +0x40000 when
+- *                     the frame buffer exceeds 0x1638 and the format
+- *                     is 4:2:0), then |= 0x7c (irq enable)
+- *                     [V-lib JpegHwDec 0x6bd4, helper 0x57b4]
+- *   0x2c  VLD_OFFSET  (scan_start - buf_start) * 8   [V-lib 0x6fc4]
+- *   0x30  VLD_LEN     scan_len * 8                   [V-lib 0x6fe8]
+- *   0x28  VLD_ADDR    0x70000000 | (pa & 0xfffffff0) | (pa >> 28)
+- *                     [V-lib 0x7014..0x7048]
+- *   0x18  TRIGGER     byte0 = 0x0e (start), byte3 = (chroma_fmt << 3) | 3
+- *                     [V-lib 0x7058 strb #0xe; InitJpegHw 0x64c8 strb]
+- *   0x1c  INT_STATUS  clear by writing 0xf            [V-lib 0x5810]
++ * Vendor register sequence (offsets relative to VE+0x100):
+  *
+- * Chroma-format encoding (trigger byte 3, bits 6:3) from SetJpegFormat:
+- *   0 = 2h x 2v (4:2:0/4:2:2 family)   1 = 4h x 1v   2 = 2h x 1v
+- *   3 = 1h x 1v (4:4:4)                4 = 1h x 2v   5 = grey/other
+- *   6 = other.  [V-lib SetJpegFormat 0x5934..0x5af4]
++ *   0xc0  CTRL/DRI    ctx_dri | (grayscale << 31)         [InitJpegHw]
++ *   0x18  TRIGGER     byte3 = (chroma_fmt << 3) | 3; the codec/format
++ *                     byte MUST be written before the FIFOs below
++ *                     (InitJpegHw 0x64c8), then byte0 = 0x0e at start
++ *                     (JpegHwDec 0x7058)
++ *   0x80  QTBL_FIFO   luma:   0x4000 | (i << 8) | q_luma[i]
++ *                     chroma:         (i << 8) | q_chroma[i], i=0..63;
++ *                     values stay in DQT file (zigzag) order
++ *   0xe0  HUFF_CTRL   0
++ *   0xe4  HUFF_FIFO   512 words built from the DHT segments, or the
++ *                     Annex-K default table when no DHT is present
++ *   0xcc  OUT_LUMA    luma plane DMA address
++ *   0xd0  OUT_CHROMA  chroma plane DMA address
++ *   0xb8  PIC_SIZE    ((rows - 1) << 16) | (cols - 1), with
++ *                     cols = ceil(W / (8 * max_h))
++ *                     rows = ceil(H / (8 * max_v))
++ *   0xd4  OUT_FLAGS   0
++ *   0x34  VLD_END     physical address of the last bitstream byte
++ *   0x14  INT_CTRL    0x180 (decode ctrl) | 0x7c (IRQ mask) = 0x1fc
++ *   0x2c  VLD_OFFSET  (scan_start - buffer_start) * 8
++ *   0x30  VLD_LEN     (buffer_end - scan_start) * 8  (includes EOI)
++ *   0x28  VLD_ADDR    0x70000000 | (pa & 0x0ffffff0) | (pa >> 28)
++ *   0x18  TRIGGER     byte0 = 0x0e (start VLD)
++ *   0x1c  INT_STATUS  cleared by writing 0xf
+  *
+- * Registers 0xc4/0xc8/0xe8/0xec/0xf0 are NOT touched by libawmjpeg;
+- * they belong to the separate "mjpegplus" IP block driven by
+- * libawmjpegplus.so (uMjpegPlusRegisterBaseAddr) and are not part of
+- * this DECJPEG block.
++ * Chroma format encoding (trigger byte 3, bits 6:3), matching
++ * SetJpegFormat():
++ *   0 = 2h x 2v   1 = 4h x 1v   2 = 2h x 1v   3 = 1h x 1v
++ *   4 = 1h x 2v   5 = grayscale/other   6 = other
+  *
+- * Everything below marked [U] is still UNVERIFIED on hardware.
++ * The engine writes NV12/YU12-style planes to OUT_LUMA/OUT_CHROMA using
++ * the stride and output format programmed by cedrus_dst_format_set().
+  */
+ 
+ #include <linux/platform_device.h>
+@@ -93,13 +62,7 @@
+ #include "cedrus_hw.h"
+ #include "cedrus_regs.h"
+ 
+-/* ------------------------------------------------------------------ */
+-/* Register map: DECJPEG block (base 0x0e00 from VE base)              */
+-/* [V] vendor BSP / libve. [V-lib] vendor libawmjpeg disassembly.      */
+-/* [U] UNVERIFIED — confirm on hardware (see TEST-PLAN.md).            */
+-/* ------------------------------------------------------------------ */
+-
+-#define VE_JPEG_BASE			0xe00	/* [V] ve_plat_sun55iw6.h */
++#define VE_JPEG_BASE			0x100	/* [V] classic MACC MPEG/JPEG group 1 */
+ 
+ #define VE_JPEG_INT_CTRL		(VE_JPEG_BASE + 0x14)
+ #define VE_JPEG_TRIGGER			(VE_JPEG_BASE + 0x18)
+@@ -116,53 +79,37 @@
+ #define VE_JPEG_OUT_FLAGS		(VE_JPEG_BASE + 0xd4)
+ #define VE_JPEG_HUFF_CTRL		(VE_JPEG_BASE + 0xe0)
+ #define VE_JPEG_HUFF_FIFO		(VE_JPEG_BASE + 0xe4)
++#define VE_JPEG_ERR_CLR_A		(VE_JPEG_BASE + 0xc4)
++#define VE_JPEG_ERR_CLR_B		(VE_JPEG_BASE + 0xc8)
++#define VE_JPEG_MBLOCK_ADDR		(VE_JPEG_BASE + 0x10)
+ #define VE_JPEG_INT_MASK		0x7c
+ #define VE_JPEG_INT_FIRED		0x07
+ #define VE_JPEG_CTRL_BITS		0x180	/* [V-lib] decode ctrl bits 7/8 */
+-#define VE_JPEG_CTRL_BIG420		0x40000	/* [V-lib] buf > 0x1638 + 4:2:0 */
+ #define VE_JPEG_TRIGGER_JPEG		0x03	/* [V-lib] trigger byte3 low */
+ #define VE_JPEG_TRIGGER_VLD		0x0e	/* [V-lib] trigger byte0 */
+ #define VE_JPEG_VLD_FLAGS		0x70000000
+ #define VE_JPEG_C0_GRAY			(1U << 31)	/* [V-lib] grey select */
+ 
+-/* VE TOP block: module select word at TOP+0x00, bit 5 = JPEG [V]. */
+-#define VE_TOP_BASE			0x000	/* [V] libVE group 0 / ve_plat_common.c */
+-#define VE_TOP_CTRL			(VE_TOP_BASE + 0x00) /* [V] "top reg 0x00" */
+-#define VE_TOP_CLR			(VE_TOP_BASE + 0x1c) /* [V] bit9/11 cleared for JPEG */
+-#define VE_TOP_CLR_JPEG		((1U << 9) | (1U << 11))	/* [V-lib] 0x2fc0 */
+-#define VE_TOP_SEL_JPEG		(0x1 << 5)	/* [V] libVE 0x3e2c/0x42ec orr #0x20 */
+-#define VE_TOP_SEL_NIBBLE	0xf	/* [V-lib] module-select low nibble */
+-/* Values captured from the vendor 5.15 stack's InitializeVideoDecoder
+- * (MJPEG) via /dev/cedar_dev mmap on the vendor image. */
+-#define VE_VENDOR_CTRL		0xc0130407u
+-#define VE_VENDOR_MODE		0x00000300u
+-/* [V-lib] libVE VeReset JPEG paths: resetJpegDecoder pulses TOP+0x04
+- * bit16 (0x3320..0x333c) after writing the select nibble to 7 (0x41fc),
+- * and the decoder-reset path pulses TOP+0x2c bit0 (0x34d4..0x34ec)
+- * around the bit5 enable/disable (0x4270/0x4358).
+- */
+-#define VE_TOP_RST			(VE_TOP_BASE + 0x04)
+-#define VE_TOP_RST_JPEG		(0x1 << 16)
+-#define VE_TOP_DEC_RST		(VE_TOP_BASE + 0x2c)
+-#define VE_TOP_DEC_RST_BIT	(0x1 << 0)
+-
+-/* JPEG max decoded size per A523 manual: 64 megapixel snapshot cap is
+- * for the encoder; decode side is bounded by the V4L2 format limits.
+- */
+-
+ /* Baseline Annex K quantisation tables in zigzag order. */
+ static const u8 cedrus_jpeg_qt_luma[64] = {
+-	16, 11, 12, 14, 12, 10, 16, 14, 13, 14, 18, 17, 16, 19, 24, 40,
+-	26, 24, 22, 22, 24, 49, 35, 37, 29, 40, 58, 51, 61, 60, 57, 51,
+-	56, 55, 64, 72, 92, 72, 61, 58, 70, 85, 96, 79, 83, 87, 92, 102,
+-	104, 113, 112, 106, 104, 94, 106, 121, 120, 113, 118, 114,
++	16, 11, 12, 14, 12, 10, 16, 14,
++	13, 14, 18, 17, 16, 19, 24, 40,
++	26, 24, 22, 22, 24, 49, 35, 37,
++	29, 40, 58, 51, 61, 60, 57, 51,
++	56, 55, 64, 72, 92, 78, 64, 68,
++	87, 69, 55, 56, 80, 109, 81, 87,
++	95, 98, 103, 104, 103, 62, 77, 113,
++	121, 112, 100, 120, 92, 101, 103, 99,
+ };
+ static const u8 cedrus_jpeg_qt_chroma[64] = {
+-	17, 18, 24, 21, 24, 47, 26, 26, 47, 92, 51, 56, 66, 99, 93, 81,
+-	82, 91, 87, 95, 105, 108, 109, 121, 118, 114, 104, 100, 107,
+-	112, 120, 118, 108, 107, 106, 105, 104, 103, 102, 101, 100,
+-	99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89, 88, 87, 86, 85, 84,
+-	83, 82, 81, 80, 79, 78,
++	17, 18, 18, 24, 21, 24, 47, 26,
++	26, 47, 99, 66, 56, 66, 99, 99,
++	99, 99, 99, 99, 99, 99, 99, 99,
++	99, 99, 99, 99, 99, 99, 99, 99,
++	99, 99, 99, 99, 99, 99, 99, 99,
++	99, 99, 99, 99, 99, 99, 99, 99,
++	99, 99, 99, 99, 99, 99, 99, 99,
++	99, 99, 99, 99, 99, 99, 99, 99,
+ };
+ 
+ static const u32 cedrus_jpeg_default_huffman[512] = {
+@@ -234,6 +181,158 @@ static const u32 cedrus_jpeg_default_huf
+ 
+ static u16 cedrus_be16(const u8 *p) { return (p[0] << 8) | p[1]; }
+ 
++/* One DHT segment from the bitstream, as collected by JpegGetDht. */
++struct cedrus_jpeg_dht {
++	u8 ac;		/* 1 for AC table (Tc/Th bit 4 set) */
++	u8 id;		/* Th low nibble: 0 or 1 */
++	u8 bits[16];
++	u8 sym[256];
++	u16 nsym;
++};
++
++/*
++ * Scan markers for DHT (0xc4) and DRI (0xdc). Mirrors the vendor
++ * marker reader: DHT payload is Tc/Th byte + 16 BITS bytes + HUFFVAL
++ * symbols; DRI is a 16-bit restart interval.
++ */
++static void cedrus_jpeg_parse_dht_dri(const u8 *b, u32 len,
++				      struct cedrus_jpeg_dht *dht, u32 *ndht,
++				      u16 *dri)
++{
++	u32 i = 0;
++
++	*ndht = 0;
++	*dri = 0;
++	while (i + 4 <= len) {
++		u32 seg, k;
++		u8 m;
++
++		if (b[i] != 0xff) {
++			i++;
++			continue;
++		}
++		while (i < len && b[i] == 0xff)
++			i++;
++		if (i >= len)
++			break;
++		m = b[i];
++		if (m == 0xd8) { /* SOI, no length */
++			i++;
++			continue;
++		}
++		if (m == 0xda || m == 0xd9)
++			break;
++		if (m == 0x01 || (m >= 0xd0 && m <= 0xd7)) {
++			i++;
++			continue;
++		}
++		if (i + 2 >= len)
++			break;
++		seg = (b[i + 1] << 8) | b[i + 2];
++		if (seg < 2 || i + 1 + seg > len)
++			break;
++		if (m == 0xdc && seg >= 4) {
++			*dri = (b[i + 3] << 8) | b[i + 4];
++		} else if (m == 0xc4 && *ndht < 4 && seg >= 20) {
++			u32 j = i + 3, end = i + 1 + seg;
++
++			while (j + 17 <= end && *ndht < 4) {
++				struct cedrus_jpeg_dht *d = &dht[*ndht];
++				u8 tc_th = b[j++];
++
++				d->ac = (tc_th & 0x10) != 0;
++				d->id = tc_th & 0x0f;
++				for (k = 0; k < 16; k++)
++					d->bits[k] = b[j + k];
++				j += 16;
++				{
++					u32 sum = 0;
++
++					for (k = 0; k < 16; k++)
++						sum += d->bits[k];
++					d->nsym = sum > 256 ? 256 : sum;
++				}
++				if (j + d->nsym > end)
++					d->nsym = end - j;
++				for (k = 0; k < d->nsym; k++)
++					d->sym[k] = b[j + k];
++				j += d->nsym;
++				(*ndht)++;
++			}
++		}
++		i += 1 + seg;
++	}
++}
++
++/*
++ * Build the 512-word Huffman FIFO image exactly as libawmjpeg's
++ * FillJpegHuffmanTable (0x5b0c) does from the JpegGetDht payloads:
++ *
++ *   quadrant t (0..3), u16 base = ht + 32*t:
++ *     base[0..15]   cumulative first-code values (fc[0]=0,
++ *                   fc[k]=(fc[k-1]+bits[k-1])<<1; trailing zero-length
++ *                   entries overwritten with 0xffff)
++ *     base[16..23]  BITS byte pairs (bits[2k] | bits[2k+1]<<8)
++ *     base[24..31]  zero
++ *   symbols: ht[512 + 128*t + k] = sym[2k] | sym[2k+1]<<8 (zero-padded)
++ *
++ * Quadrant order mirrors the vendor: DC tables in file order take
++ * quadrants 0 and 2, AC tables quadrants 1 and 3. FIFO word j is
++ * ht[2j] | ht[2j+1]<<16, written to 0xe4 after 0xe0 <- 0.
++ */
++static void cedrus_jpeg_write_huffman(struct cedrus_dev *dev,
++				      const struct cedrus_jpeg_dht *dht,
++				      u32 ndht)
++{
++	static u16 ht[1024];
++	u32 t, k;
++
++	/* Annex-K default image; file DHT tables overwrite their quadrant. */
++	memcpy(ht, cedrus_jpeg_default_huffman, sizeof(ht));
++
++	for (t = 0; t < ndht; t++) {
++		const struct cedrus_jpeg_dht *d = &dht[t];
++		u32 q, fc = 0;
++		u16 *base;
++
++		q = (d->id & 1) * 2 + (d->ac ? 1 : 0);
++
++		base = &ht[32 * q];
++		{
++			u8 cum[16];
++			u32 sum = 0;
++
++			for (k = 0; k < 16; k++) {
++				cum[k] = sum & 0xff;
++				sum += d->bits[k];
++				base[k] = fc;
++				fc = (fc + d->bits[k]) << 1;
++			}
++			for (k = 8; k > 0; k--) {
++				if (cum[2 * k - 1] != 0)
++					break;
++				base[16 + k - 1] = 0xffff;
++			}
++			for (k = 0; k < 8; k++)
++				base[16 + k] = cum[2 * k] |
++					      (cum[2 * k + 1] << 8);
++		}
++		for (k = 16; k > 0 && d->bits[k - 1] == 0; k--)
++			base[k - 1] = 0xffff;
++		for (k = 0; k < 128; k++) {
++			u32 s = 2 * k;
++
++			ht[512 + 128 * q + k] =
++				(s < d->nsym ? d->sym[s] : 0) |
++				(s + 1 < d->nsym ? d->sym[s + 1] << 8 : 0);
++		}
++	}
++
++	for (k = 0; k < 512; k++)
++		cedrus_write(dev, VE_JPEG_HUFF_FIFO,
++			     ht[2 * k] | (ht[2 * k + 1] << 16));
++}
++
+ /*
+  * Locate SOS and parse SOF0/1/2. Returns the chroma-format code used by
+  * the vendor trigger (SetJpegFormat encoding) plus the maximum component
+@@ -246,20 +345,28 @@ static bool cedrus_jpeg_find_sos(const u
+ 	*w = 0; *h = 0; *fmt = 0; *maxh = 1; *maxv = 1;
+ 	while (i + 3 < len) {
+ 		u8 m; u32 l;
+-		if (b[i] != 0xff) { i++; continue; }
+-		while (i < len && b[i] == 0xff) i++;
+-		if (i >= len) break;
++		if (b[i] != 0xff) {
++			i++;
++			continue;
++		}
++		while (i < len && b[i] == 0xff)
++			i++;
++		if (i >= len)
++			break;
+ 		m = b[i++];
+-		if (m == 0xd8 || m == 0xd9 || (m >= 0xd0 && m <= 0xd7)) continue;
+-		if (i + 1 >= len) return false;
++		if (m == 0xd8 || m == 0xd9 || (m >= 0xd0 && m <= 0xd7))
++			continue;
++		if (i + 1 >= len)
++			return false;
+ 		l = cedrus_be16(b + i);
+-		if (l < 2 || i + l > len) return false;
++		if (l < 2 || i + l > len)
++			return false;
+ 		if ((m == 0xc0 || m == 0xc1 || m == 0xc2) && l >= 9) {
+ 			u8 ncomp = b[i + 7], k;
+ 			*h = cedrus_be16(b + i + 3);
+ 			*w = cedrus_be16(b + i + 5);
+-			for (k = 0; k < ncomp && i + 9 + 2 * k < len; k++) {
+-				u8 hv = b[i + 9 + 2 * k];
++			for (k = 0; k < ncomp && i + 9 + 3 * k < len; k++) {
++				u8 hv = b[i + 9 + 3 * k];
+ 				*maxh = max(*maxh, hv >> 4);
+ 				*maxv = max(*maxv, hv & 0xf);
+ 			}
+@@ -270,11 +377,21 @@ static bool cedrus_jpeg_find_sos(const u
+ 			if (ncomp == 1)
+ 				*fmt = 5;
+ 			switch (b[i + 9]) {
+-			case 0x22: *fmt = 0; break;
+-			case 0x41: *fmt = 1; break;
+-			case 0x21: *fmt = 2; break;
+-			case 0x11: *fmt = 3; break;
+-			case 0x12: *fmt = 4; break;
++			case 0x22:
++				*fmt = 0;
++				break;
++			case 0x41:
++				*fmt = 1;
++				break;
++			case 0x21:
++				*fmt = 2;
++				break;
++			case 0x11:
++				*fmt = 3;
++				break;
++			case 0x12:
++				*fmt = 4;
++				break;
+ 			}
+ 		}
+ 		if (m == 0xda) {
+@@ -287,44 +404,66 @@ static bool cedrus_jpeg_find_sos(const u
+ 	return false;
+ }
+ 
+-/*
+- * Mirror of the vendor libVE JPEG reset/enable sequence:
+- *  - VeReset (0x31c0 path): select nibble <- 7 (0x41fc bfxil #7),
+- *    pulse TOP+0x04 bit16 (0x3320..0x333c), then setTopRegistersJpeg.
+- *  - VeReset (0x33e8 path): clear bit5, pulse TOP+0x2c bit0
+- *    (0x34d4..0x34ec), set bit5 (enableJpegDecoder 0x4270).
+- * Both pulses run before bit 5 is (re)asserted; on A523 bit 5 only
+- * sticks after them.
+- */
+-static void cedrus_jpeg_top_reset(struct cedrus_dev *dev)
++static void cedrus_jpeg_parse_dqt(const u8 *b, u32 len, u8 *luma, u8 *chroma)
+ {
+-	u32 reg;
++	u32 i = 0;
+ 
+-	/* select nibble <- 7, as in the vendor reset path. */
+-	reg = cedrus_read(dev, VE_TOP_CTRL);
+-	cedrus_write(dev, VE_TOP_CTRL, (reg & ~VE_TOP_SEL_NIBBLE) | 0x7);
+-
+-	/* resetJpegDecoder: pulse TOP+0x04 bit16. [V-lib 0x3320..0x333c] */
+-	reg = cedrus_read(dev, VE_TOP_RST);
+-	cedrus_write(dev, VE_TOP_RST, reg | VE_TOP_RST_JPEG);
+-	reg = cedrus_read(dev, VE_TOP_RST);
+-	cedrus_write(dev, VE_TOP_RST, reg & ~VE_TOP_RST_JPEG);
+-
+-	/* decoder reset: pulse TOP+0x2c bit0. [V-lib 0x34d4..0x34ec] */
+-	reg = cedrus_read(dev, VE_TOP_DEC_RST);
+-	cedrus_write(dev, VE_TOP_DEC_RST, reg | VE_TOP_DEC_RST_BIT);
+-	reg = cedrus_read(dev, VE_TOP_DEC_RST);
+-	cedrus_write(dev, VE_TOP_DEC_RST, reg & ~VE_TOP_DEC_RST_BIT);
+-
+-	/* Vendor InitializeVideoDecoder top image captured from vendor image. */
+-	cedrus_write(dev, VE_TOP_CTRL, VE_VENDOR_CTRL);
+-	cedrus_write(dev, VE_TOP_RST, VE_VENDOR_MODE);
+-	cedrus_write(dev, VE_TOP_BASE + 0x1c, 0x00010000);
+-	cedrus_write(dev, 0x030, 0x00000200);
+-	cedrus_write(dev, 0x040, 0x0000000f);
+-	cedrus_write(dev, 0x080, 0x00001c55);
+-	cedrus_write(dev, 0x084, 0x000fffff);
+-	cedrus_write(dev, 0x088, 0x00008000);
++	while (i + 4 <= len) {
++		u32 seg, j, end;
++		u32 marker;
++		u8 *dst;
++
++		if (b[i] != 0xff) {
++			i++;
++			continue;
++		}
++		while (i < len && b[i] == 0xff)
++			i++;
++		if (i >= len)
++			break;
++		marker = b[i];
++		if (marker == 0xd8) { /* SOI, no length */
++			i++;
++			continue;
++		}
++		if (marker == 0xda || marker == 0xd9)
++			break;
++		if (marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
++			i++;
++			continue;
++		}
++		if (i + 2 >= len)
++			break;
++		seg = (b[i + 1] << 8) | b[i + 2];
++		if (seg < 2 || i + 1 + seg > len)
++			break;
++		if (marker == 0xdb) {
++			j = i + 3;
++			end = i + 1 + seg;
++			while (j < end) {
++				u8 pq_tq = b[j++];
++				u8 tq = pq_tq & 0x0f;
++				u8 pq = pq_tq >> 4;
++				int k;
++				int bytes = pq ? 128 : 64;
++				if (tq == 0)
++					dst = luma;
++				else if (tq == 1)
++					dst = chroma;
++				else
++					dst = NULL;
++				if (j + bytes > end) break;
++				for (k = 0; k < 64; k++) {
++					u32 v = pq ? ((b[j + 2 * k] << 8) | b[j + 2 * k + 1])
++						   : b[j + k];
++					if (dst)
++						dst[k] = v > 255 ? 255 : v;
++				}
++				j += bytes;
++			}
++		}
++		i += 1 + seg; /* marker code + length + payload */
++	}
+ }
+ 
+ static int cedrus_jpeg_setup(struct cedrus_ctx *ctx, struct cedrus_run *run)
+@@ -335,7 +474,7 @@ static int cedrus_jpeg_setup(struct cedr
+ 	u32 len = vb2_get_plane_payload(src, 0);
+ 	dma_addr_t bs, out_y, out_c;
+ 	u16 w, h; u8 fmt, maxh, maxv;
+-	u32 off, slen, cols, rows, reg;
++	u32 off, slen, cols, rows, reg; u16 dri;
+ 	unsigned int i;
+ 
+ 	if (!buf || len < 4)
+@@ -343,43 +482,66 @@ static int cedrus_jpeg_setup(struct cedr
+ 	if (!cedrus_jpeg_find_sos(buf, len, &off, &slen, &w, &h, &fmt,
+ 				  &maxh, &maxv))
+ 		return -EINVAL;
+-	if (!w || !h) return -EINVAL;
++	if (!w || !h)
++		return -EINVAL;
++
++	if (cedrus_engine_enable(ctx))
++		return -EINVAL;
++	cedrus_dst_format_set(dev, &ctx->dst_fmt);
+ 
+ 	/*
+-	 * Vendor ordering (libVE VeReset/VeEnableVe run at decoder init,
+-	 * before libawmjpeg InitJpegHw/JpegHwDec touch DECJPEG): the TOP
+-	 * module-select word (bit 5) is set BEFORE any DECJPEG register is
+-	 * programmed. Program the block only after it is selected, in case
+-	 * the DECJPEG register file sits behind the module-select gate.
+-	 *
+-	 * Hardware note: on A523 a bare "OR bit5" to TOP+0x00 does not
+-	 * stick (readback c0200000: bits 30/31 read-only, bit 21 sticks,
+-	 * bit 5 does not). The vendor reset paths pulse the TOP reset
+-	 * bits first, so mirror that sequence here.
++	 * Vendor InitJpegHw writes the trigger codec/format byte before
++	 * programming the quant/Huffman FIFOs (0x64c8).  Doing it after
++	 * the FIFOs leaves the engine decoding with stale Huffman/quant
++	 * state (status reports error bit 1 and the output is garbage).
+ 	 */
+-	cedrus_jpeg_top_reset(dev);
++	cedrus_write(dev, VE_JPEG_TRIGGER,
++		     (VE_JPEG_TRIGGER_JPEG | (fmt << 3)) << 24);
+ 
+-	/* Quant FIFO: luma table flagged 0x4000, then chroma. [V-lib] */
+-	for (i = 0; i < 64; i++)
+-		cedrus_write(dev, VE_JPEG_QTBL_FIFO,
+-			     0x4000 | (i << 8) | cedrus_jpeg_qt_luma[i]);
+-	for (i = 0; i < 64; i++)
+-		cedrus_write(dev, VE_JPEG_QTBL_FIFO,
+-			     (i << 8) | cedrus_jpeg_qt_chroma[i]);
+-	/* Huffman: ctrl 0 then 512 words. [V-lib] */
+-	cedrus_write(dev, VE_JPEG_HUFF_CTRL, 0);
+-	for (i = 0; i < ARRAY_SIZE(cedrus_jpeg_default_huffman); i++)
+-		cedrus_write(dev, VE_JPEG_HUFF_FIFO,
+-			     cedrus_jpeg_default_huffman[i]);
++	{
++		u8 qt_luma[64], qt_chroma[64];
++
++		memcpy(qt_luma, cedrus_jpeg_qt_luma, 64);
++		memcpy(qt_chroma, cedrus_jpeg_qt_chroma, 64);
++
++		cedrus_jpeg_parse_dqt(buf, len, qt_luma, qt_chroma);
++		/*
++		 * Quant FIFO: index = zigzag (file) position, value = quant
++		 * level. JpegGetDqt (0x3b48) stores DQT values in file order
++		 * at ctx+196+128*tq and InitJpegHw (0x64f4/0x6574) writes
++		 * q[i] to FIFO index i — the hardware expects zigzag order,
++		 * NOT natural order.
++		 */
++		for (i = 0; i < 64; i++)
++			cedrus_write(dev, VE_JPEG_QTBL_FIFO,
++				     0x4000 | (i << 8) | qt_luma[i]);
++		for (i = 0; i < 64; i++)
++			cedrus_write(dev, VE_JPEG_QTBL_FIFO,
++				     (i << 8) | qt_chroma[i]);
++	}
++	/*
++	 * Huffman: ctrl 0 then 512 words. [V-lib] Use the file's DHT tables
++	 * when present (FillJpegHuffmanTable 0x5b0c builds them from
++	 * JpegGetDht); fall back to the Annex-K default image, which is a
++	 * byte-for-byte copy of the vendor .data table at 0x19130.
++	 */
++	{
++		struct cedrus_jpeg_dht dht[4];
++		u32 ndht;
++
++		cedrus_jpeg_parse_dht_dri(buf, len, dht, &ndht, &dri);
++		cedrus_write(dev, VE_JPEG_HUFF_CTRL, 0);
++		cedrus_jpeg_write_huffman(dev, dht, ndht);
++	}
+ 
+ 	/* MCU block is 8*max_h x 8*max_v, not a fixed 16x16. [V-lib] */
+ 	cols = DIV_ROUND_UP(w, maxh << 3);
+ 	rows = DIV_ROUND_UP(h, maxv << 3);
+ 	reg = (((rows - 1) & 0xffff) << 16) | ((cols - 1) & 0xffff);
+ 	cedrus_write(dev, VE_JPEG_PIC_SIZE, reg);
+-	/* 0xc0: grey select in bit 31. [V-lib] */
++	/* 0xc0: DRI in the low bits, grey select in bit 31. [V-lib] */
+ 	cedrus_write(dev, VE_JPEG_CTRL_DRI,
+-		     fmt == 5 ? VE_JPEG_C0_GRAY : 0);
++		     (fmt == 5 ? VE_JPEG_C0_GRAY : 0) | dri);
+ 
+ 	bs = vb2_dma_contig_plane_dma_addr(src, 0);
+ 	out_y = cedrus_buf_addr(&run->dst->vb2_buf, &ctx->dst_fmt, 0);
+@@ -389,7 +551,8 @@ static int cedrus_jpeg_setup(struct cedr
+ 	cedrus_write(dev, VE_JPEG_OUT_FLAGS, 0);
+ 	/* VLD_ADDR/OFFSET/LEN are written by the vendor only after
+ 	 * INT_CTRL bits 7/8 are set (JpegHwDec 0x6bd4 -> 0x6fc4/0x6fe8/
+-	 * 0x7038); stash the values and program them in trigger(). */
++	 * 0x7038); stash the values and program them in trigger().
++	 */
+ 	ctx->jpeg_vld_pa = bs;
+ 	ctx->jpeg_vld_off = off;
+ 	ctx->jpeg_vld_len = slen;
+@@ -405,29 +568,22 @@ static int cedrus_jpeg_setup(struct cedr
+ static void cedrus_jpeg_trigger(struct cedrus_ctx *ctx)
+ {
+ 	struct cedrus_dev *dev = ctx->dev;
+-	u32 reg = cedrus_read(dev, VE_TOP_CTRL);
++	u32 reg;
+ 
+-	cedrus_write(dev, VE_TOP_CTRL,
+-		     (reg & ~BIT(22)) | BIT(21) | VE_TOP_SEL_JPEG);
+-	/* 0x14 = decode control bits 7/8 plus irq enables. [V-lib] */
+ 	cedrus_write(dev, VE_JPEG_INT_CTRL,
+ 		     VE_JPEG_CTRL_BITS | VE_JPEG_INT_MASK);
+-	/* VLD window after INT_CTRL bits 7/8, as in JpegHwDec. [V-lib] */
+ 	cedrus_write(dev, VE_JPEG_VLD_OFFSET, ctx->jpeg_vld_off * 8);
+ 	cedrus_write(dev, VE_JPEG_VLD_LEN, ctx->jpeg_vld_len * 8);
+-	/* VLD_ADDR: keep bits 4..31 of the PA, mirror bits 28..31 into
+-	 * 0..3, flag 0x7. [V-lib 0x7014..0x7048] */
+ 	reg = VE_JPEG_VLD_FLAGS |
+-	      (lower_32_bits(ctx->jpeg_vld_pa) & 0xfffffff0) |
++	      (lower_32_bits(ctx->jpeg_vld_pa) & 0x0ffffff0) |
+ 	      (lower_32_bits(ctx->jpeg_vld_pa) >> 28);
+ 	cedrus_write(dev, VE_JPEG_VLD_ADDR, reg);
+-	/* Vendor writes byte3 (chroma format | 3) during init, then
+-	 * byte0 = 0x0e to kick the VLD. Do it as two ordered writes so the
+-	 * trigger is not latched before the format byte is visible. */
++	/* Clear error / macroblock-address state. */
++	cedrus_write(dev, VE_JPEG_ERR_CLR_A, 0);
++	cedrus_write(dev, VE_JPEG_ERR_CLR_B, 0);
++	cedrus_write(dev, VE_JPEG_MBLOCK_ADDR, 0);
+ 	reg = (VE_JPEG_TRIGGER_JPEG | (ctx->jpeg_chroma_fmt << 3)) << 24;
+-	cedrus_write(dev, VE_JPEG_TRIGGER, reg);
+ 	cedrus_write(dev, VE_JPEG_TRIGGER, reg | VE_JPEG_TRIGGER_VLD);
+-	/* Vendor clears INT_STATUS after the kick (helper 0x57dc). */
+ 	reg = cedrus_read(dev, VE_JPEG_INT_STATUS);
+ 	cedrus_write(dev, VE_JPEG_INT_STATUS, reg | 0xf);
+ }
+@@ -435,8 +591,14 @@ static void cedrus_jpeg_trigger(struct c
+ static enum cedrus_irq_status
+ cedrus_jpeg_irq_status(struct cedrus_ctx *ctx)
+ {
+-	u32 status = cedrus_read(ctx->dev, VE_JPEG_INT_STATUS);
+-	return (status & VE_JPEG_INT_FIRED) ? CEDRUS_IRQ_OK : CEDRUS_IRQ_NONE;
++	struct cedrus_dev *dev = ctx->dev;
++	u32 status = cedrus_read(dev, VE_JPEG_INT_STATUS);
++
++	if (!(status & VE_JPEG_INT_FIRED))
++		return CEDRUS_IRQ_NONE;
++	if ((status & 0x6) || !(status & 0x1))
++		return CEDRUS_IRQ_ERROR;
++	return CEDRUS_IRQ_OK;
+ }
+ 
+ static void cedrus_jpeg_irq_clear(struct cedrus_ctx *ctx)
+@@ -450,14 +612,12 @@ static void cedrus_jpeg_irq_disable(stru
+ {
+ 	struct cedrus_dev *dev = ctx->dev;
+ 	u32 reg = cedrus_read(dev, VE_JPEG_INT_CTRL);
++
+ 	cedrus_write(dev, VE_JPEG_INT_CTRL, reg & ~VE_JPEG_INT_MASK);
+ }
+ 
+ static void cedrus_jpeg_stop(struct cedrus_ctx *ctx)
+ {
+-	struct cedrus_dev *dev = ctx->dev;
+-	u32 reg = cedrus_read(dev, VE_TOP_CTRL);
+-	cedrus_write(dev, VE_TOP_CTRL, reg & ~VE_TOP_SEL_JPEG);
+ 	cedrus_jpeg_irq_disable(ctx);
+ }
+ 
+@@ -468,4 +628,4 @@ struct cedrus_dec_ops cedrus_dec_ops_jpe
+ 	.setup		= cedrus_jpeg_setup,
+ 	.stop		= cedrus_jpeg_stop,
+ 	.trigger	= cedrus_jpeg_trigger,
+-};
+\ No newline at end of file
++};
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
+@@ -121,13 +121,10 @@ int cedrus_engine_enable(struct cedrus_c
+ 		reg |= VE_MODE_DEC_H265;
+ 		break;
+ 
+-	/*
+-	 * JPEG decode is a separate DECJPEG block on sun55i, selected
+-	 * via the VE TOP module-select word (bit 5), not via VE_MODE.
+-	 * cedrus_jpeg_trigger() handles that; nothing to program here.
+-	 */
++	/* JPEG decode uses the classic MACC engine in the DEC_MPEG block. */
+ 	case V4L2_PIX_FMT_JPEG:
+-		return 0;
++		reg |= VE_MODE_DEC_MPEG;
++		break;
+ 
+ 	default:
+ 		return -EINVAL;
