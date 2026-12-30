@@ -1,0 +1,39 @@
+From 38fccb0406c3964287731db7d6496b0ad94e05a2 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Wed, 18 Nov 2026 17:08:53 +0100
+Subject: [PATCH 3/6] dt-bindings: pwm: sun20i: Use generic npwms property
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ .../devicetree/bindings/pwm/allwinner,sun20i-d1-pwm.yaml    | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+--- a/Documentation/devicetree/bindings/pwm/allwinner,sun20i-d1-pwm.yaml
++++ b/Documentation/devicetree/bindings/pwm/allwinner,sun20i-d1-pwm.yaml
+@@ -39,7 +39,7 @@ properties:
+   resets:
+     maxItems: 1
+ 
+-  allwinner,npwms:
++  npwms:
+     $ref: /schemas/types.yaml#/definitions/uint32
+     description: The number of PWM channels configured for this instance
+     minimum: 1
+@@ -54,7 +54,7 @@ required:
+   - clocks
+   - clock-names
+   - resets
+-  - allwinner,npwms
++  - npwms
+ 
+ examples:
+   - |
+@@ -68,7 +68,7 @@ examples:
+       clock-names = "bus", "hosc", "apb";
+       resets = <&ccu RST_BUS_PWM>;
+       #pwm-cells = <0x3>;
+-      allwinner,npwms = <8>;
++      npwms = <8>;
+     };
+ 
+ ...
