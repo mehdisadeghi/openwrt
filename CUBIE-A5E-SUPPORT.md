@@ -7,7 +7,7 @@ OpenWrt fork for the Radxa Cubie A5E (Allwinner A523/A527, sun55i, 4×Cortex-A53
 - Device tree, clock/reset, pinctrl, PMIC (AXP717 + AXP323), regulators, CPU DVFS (both clusters), PSCI 1.0 + CPU idle states, thermal zones/cooling, watchdog, RTC, hwmon/GPADC, IOMMU, hwspinlock.
 - SPI-NOR boot flash, SD card (incl. UHS-I `vqmmc` switching), optional eMMC footprint (HS200/HS400 wiring, disabled by default; unpopulated on standard E0 SKUs), PCIe Gen2 (M.2 NVMe), USB3, GMAC1 (with AXI/MTL tuning), M.2/USB3 shared-lane DT variant.
 - GPU: Panfrost with A523 OPP table (150–792 MHz).
-- Output image: `openwrt-sunxi-cortexa53-radxa_cubie-a5e-squashfs-sdcard.img.gz`, with WAN SSH auto-enabled via `files/` init script / uci-defaults.
+- Output image: `openwrt-sunxi-cortexa53-radxa_cubie-a5e-squashfs-sdcard.img.gz`.
 
 ## Wireless
 
@@ -60,3 +60,27 @@ OpenWrt fork for the Radxa Cubie A5E (Allwinner A523/A527, sun55i, 4×Cortex-A53
 ## Status
 
 Pre-parity baseline `cubie-a5e-wifi-bt-hdmi` carries Wi-Fi/BT/HDMI-init + stability fixes. Parity features are integrated on `cubie-a5e-parity`; HDMI output has been validated live on hardware (1920×1080 modeset reaching the monitor). Runtime validation of the remaining hardware test plan is the next step.
+
+## Fork-only travel-router profile (not for upstreaming)
+
+The `radxa_cubie-a5e` device (and the `radxa_cubie-a5e-1gb` variant, which
+inherits it) carries extra packages for use as a travel router:
+
+- **VPN:** `kmod-wireguard`, `wireguard-tools`, `luci-proto-wireguard`.
+- **Web UI:** `luci-ssl` (LuCI + uhttpd with mbedtls HTTPS; matches the
+  mbedtls wpad already in the image — no second SSL provider).
+- **Bluetooth:** `bluez-daemon`, `bluez-utils` for the AIC8800D80 BT.
+- **USB tethering / cellular WAN:** `kmod-usb-net-rndis`,
+  `kmod-usb-net-cdc-ether`, `kmod-usb-net-cdc-ncm`,
+  `kmod-usb-serial-option`, `usb-modeswitch`, `uqmi`, `umbim`, `comgt`,
+  `modemmanager`, `luci-proto-qmi`, `luci-proto-ncm`,
+  `luci-proto-modemmanager`.
+- **Diagnostics/tooling:** `curl`, `tcpdump`, `socat`, `iw`, `usbutils`
+  (Wi-Fi client stack `wpad-basic-mbedtls` was already present).
+- **Jellyfin/media test stack:** `podman` (no Jellyfin package exists in the
+  feeds; run the official container), `ffmpeg` (built with V4L2 Request
+  stateless decode and V4L2 M2M encode; `FFMPEG_V4L2_REQUEST=y`,
+  `FFMPEG_V4L2_M2M=y` pinned in `configs/cubie-a5e.config`), `v4l-utils`,
+  `libdrm`, `libudev-zero`. `TARGET_ROOTFS_PARTSIZE` is raised to 512 MiB so
+  the container runtime and image fit on the SD card. `/dev/video0` is the
+  Cedrus stateless decoder, `/dev/video1` the sunxi-venc H264 encoder.

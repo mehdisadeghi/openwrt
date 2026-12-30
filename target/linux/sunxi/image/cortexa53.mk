@@ -137,6 +137,16 @@ define Device/radxa_cubie-a5e
 	kmod-devfreq-sunxi-dmcfreq kmod-clk-sun55i-ddr \
 	kmod-sunxi-npu kmod-sunxi-g2d kmod-sunxi-vin kmod-sunxi-ve \
 	kmod-video-sun8i-di
+  # Fork-only travel-router profile (not for upstreaming): WireGuard VPN,
+  # LuCI over HTTPS, BlueZ for the AIC8800 BT, USB tethering / cellular WAN
+  # helpers and diagnostics.
+  DEVICE_PACKAGES += kmod-wireguard wireguard-tools luci-proto-wireguard \
+	luci-ssl bluez-daemon bluez-utils \
+	kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm \
+	kmod-usb-serial-option usb-modeswitch uqmi umbim comgt \
+	modemmanager luci-proto-qmi luci-proto-ncm luci-proto-modemmanager \
+	curl tcpdump socat iw usbutils \
+	video-support ffmpeg v4l-utils libdrm libudev-zero podman
   SUNXI_EXTRA_DTS := allwinner/sun55i-a527-cubie-a5e-usb3
   SUPPORTED_DEVICES += cubie-a5e
 endef
