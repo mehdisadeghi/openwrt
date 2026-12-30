@@ -350,6 +350,16 @@ define U-Boot/radxa-cubie-a5e-1gb
   ATF:=a523
 endef
 
+# Fork-only: boot.scr/u-boot for the vendor-free QEMU test profile.
+define U-Boot/radxa-cubie-a5e-qemu
+  BUILD_SUBTARGET:=cortexa53
+  NAME:=Radxa Cubie A5E (QEMU)
+  BUILD_DEVICES:=radxa_cubie-a5e-qemu
+  DEPENDS:=+PACKAGE_u-boot-radxa-cubie-a5e-qemu:trusted-firmware-a-sunxi-a523
+  UENV:=a523
+  ATF:=a523
+endef
+
 define U-Boot/bananapi_m2_plus_h3
   BUILD_SUBTARGET:=cortexa7
   NAME:=Bananapi M2 Plus H3
@@ -528,6 +538,7 @@ UBOOT_TARGETS := \
 	pine64_plus \
 	radxa-cubie-a5e \
 	radxa-cubie-a5e-1gb \
+	radxa-cubie-a5e-qemu \
 	Sinovoip_BPI_M3 \
 	sopine_baseboard \
 	orangepi_zero_plus \

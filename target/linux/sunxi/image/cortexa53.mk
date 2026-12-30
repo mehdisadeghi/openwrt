@@ -160,6 +160,39 @@ define Device/radxa_cubie-a5e-1gb
 endef
 TARGET_DEVICES += radxa_cubie-a5e-1gb
 
+# Fork-only vendor-free QEMU test profile for the Radxa Cubie A5E (not for
+# upstreaming, not the real-board parity image).  Same mainline hardware
+# stack as radxa_cubie-a5e minus:
+#   - out-of-tree vendor driver stacks: kmod-sunxi-npu (VeriSilicon/Allwinner
+#     BSP vipcore), kmod-sunxi-g2d (Allwinner G2D), kmod-sunxi-vin (Allwinner
+#     BSP VIN/CSI/ISP); legacy sunxi-ve is not selected here either.
+#   - out-of-tree radio packages kmod-aic8800 / kmod-btaic and their firmware
+#     blobs: not vendor drivers (aic8800 is a backport of the in-flight
+#     upstream wireless-next FullMAC driver, btaic is our own serdev driver),
+#     but QEMU does not emulate the SDIO Wi-Fi/BT path so they are excluded
+#     as not meaningful in QEMU.  They stay in the real board profile.
+# Keeps kmod-drm-virtio-gpu for the virtio-gpu console and adds the
+# fork-only qemu-fbcon-console package for an interactive tty1 fbcon shell.
+define Device/radxa_cubie-a5e-qemu
+  $(Device/sun55i-a527)
+  DEVICE_VENDOR := Radxa
+  DEVICE_MODEL := Cubie A5E (QEMU)
+  DEVICE_PACKAGES := audio-support kmod-drm-sun4i kmod-drm-sun8i-mixer kmod-drm-dw-hdmi-cec kmod-rc-core \
+	kmod-drm-sun8i-dw-hdmi kmod-drm-dw-hdmi-i2s-audio kmod-drm-client kmod-sound-soc-sun4i-i2s \
+	kmod-sound-soc-simple-card kmod-nvme kmod-usb-dwc3 kmod-usb3 kmod-usb-hid \
+	kmod-drm-panfrost kmod-drm-virtio-gpu video-support \
+	kmod-phy-maxio kmod-iio-sun20i-gpadc kmod-hwmon-core kmod-sunxi-ir input-support kmod-input-evdev \
+	kmod-sound-soc-sunxi-i2s kmod-sound-soc-sunxi-spdif \
+	kmod-sound-sun55i-a523-codec kmod-sound-sun50i-dmic \
+	kmod-crypto-sun55i-ce kmod-mailbox-sun55i kmod-typec-axp717 \
+	kmod-devfreq-sunxi-dmcfreq kmod-clk-sun55i-ddr \
+	kmod-video-sun8i-di qemu-fbcon-console
+  SUNXI_DTS := allwinner/sun55i-a527-cubie-a5e
+  SUNXI_EXTRA_DTS := allwinner/sun55i-a527-cubie-a5e-usb3
+  SUPPORTED_DEVICES += cubie-a5e-qemu
+endef
+TARGET_DEVICES += radxa_cubie-a5e-qemu
+
 define Device/xunlong_orangepi-one-plus
   $(Device/sun50i-h6)
   DEVICE_VENDOR := Xunlong

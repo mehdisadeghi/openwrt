@@ -1,0 +1,8 @@
+#!/bin/sh
+# Fork-only QEMU test profile: give the virtio-gpu fbcon virtual terminal an
+# interactive shell.  procd parses /etc/inittab after preinit, so appending
+# the tty1 askfirst entry here makes it effective on the same boot.  The real
+# board profile does not install this package, so its inittab is untouched.
+[ -e /dev/tty1 ] || exit 0
+grep -q '^tty1::askfirst' /etc/inittab 2>/dev/null ||
+	echo 'tty1::askfirst:/bin/sh' >> /etc/inittab
