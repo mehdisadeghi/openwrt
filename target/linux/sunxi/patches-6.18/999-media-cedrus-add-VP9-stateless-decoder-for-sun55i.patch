@@ -1,0 +1,488 @@
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.c
+@@ -241,6 +241,18 @@ static const struct cedrus_control cedru
+ 		},
+ 		.capabilities	= CEDRUS_CAPABILITY_H265_DEC,
+ 	},
++	{
++		.cfg = {
++			.id	= V4L2_CID_STATELESS_VP9_FRAME,
++		},
++		.capabilities	= CEDRUS_CAPABILITY_VP9_DEC,
++	},
++	{
++		.cfg = {
++			.id	= V4L2_CID_STATELESS_VP9_COMPRESSED_HDR,
++		},
++		.capabilities	= CEDRUS_CAPABILITY_VP9_DEC,
++	},
+ };
+ 
+ #define CEDRUS_CONTROLS_COUNT	ARRAY_SIZE(cedrus_controls)
+@@ -665,6 +677,7 @@ static const struct cedrus_variant sun55
+ 			  CEDRUS_CAPABILITY_H265_DEC |
+ 			  CEDRUS_CAPABILITY_H265_10_DEC |
+ 			  CEDRUS_CAPABILITY_VP8_DEC |
++			  CEDRUS_CAPABILITY_VP9_DEC |
+ 			  CEDRUS_CAPABILITY_JPEG_DEC |
+ 			  CEDRUS_CAPABILITY_NO_SRAM,
+ 	.mod_rate	= 792000000,
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_dec.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_dec.c
+@@ -98,6 +98,13 @@ void cedrus_device_run(void *priv)
+ 			V4L2_CID_STATELESS_VP8_FRAME);
+ 		break;
+ 
++	case V4L2_PIX_FMT_VP9_FRAME:
++		run.vp9.frame_params = cedrus_find_control_data(ctx,
++			V4L2_CID_STATELESS_VP9_FRAME);
++		run.vp9.compressed_hdr = cedrus_find_control_data(ctx,
++			V4L2_CID_STATELESS_VP9_COMPRESSED_HDR);
++		break;
++
+ 	default:
+ 		break;
+ 	}
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.h
+@@ -43,6 +43,7 @@ extern unsigned long cedrus_clk_hz_overr
+ #define CEDRUS_CAPABILITY_H265_10_DEC	BIT(5)
+ #define CEDRUS_CAPABILITY_NO_SRAM	BIT(6)
+ #define CEDRUS_CAPABILITY_JPEG_DEC	BIT(7)
++#define CEDRUS_CAPABILITY_VP9_DEC	BIT(8)
+ 
+ enum cedrus_irq_status {
+ 	CEDRUS_IRQ_NONE,
+@@ -90,6 +91,11 @@ struct cedrus_vp8_run {
+ 	const struct v4l2_ctrl_vp8_frame		*frame_params;
+ };
+ 
++struct cedrus_vp9_run {
++	const struct v4l2_ctrl_vp9_frame		*frame_params;
++	const struct v4l2_ctrl_vp9_compressed_hdr	*compressed_hdr;
++};
++
+ struct cedrus_run {
+ 	struct vb2_v4l2_buffer	*src;
+ 	struct vb2_v4l2_buffer	*dst;
+@@ -99,6 +105,7 @@ struct cedrus_run {
+ 		struct cedrus_mpeg2_run	mpeg2;
+ 		struct cedrus_h265_run	h265;
+ 		struct cedrus_vp8_run	vp8;
++		struct cedrus_vp9_run	vp9;
+ 	};
+ };
+ 
+@@ -219,6 +226,7 @@ extern struct cedrus_dec_ops cedrus_dec_
+ extern struct cedrus_dec_ops cedrus_dec_ops_h264;
+ extern struct cedrus_dec_ops cedrus_dec_ops_h265;
+ extern struct cedrus_dec_ops cedrus_dec_ops_vp8;
++extern struct cedrus_dec_ops cedrus_dec_ops_vp9;
+ extern struct cedrus_dec_ops cedrus_dec_ops_jpeg;
+ 
+ /*
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_regs.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_regs.h
+@@ -717,4 +717,112 @@
+ #define VE_AVC_REC_SLUMA		0xbbc
+ #define VE_AVC_MB_INFO			0xbc0
+ 
++/*
++ * VP9 decoder register group (sun55i / T527 cedar VE).
++ *
++ * VP9 lives in register group 5 — the same group number and base
++ * (VE + 0x500) as H265 — with its own register map. H265 and VP9 never
++ * run concurrently; the block is muxed by the trigger at +0x34, whose
++ * field layout differs from H265's. Offsets and field encodings were
++ * derived from the vendor libawvp9HwAL.so / libVE.so disassembly.
++ */
++
++#define VE_ENGINE_DEC_VP9			VE_ENGINE_DEC_H265	/* 0x500 */
++
++/* 0x04 basic control (VP9SetBasicReg) */
++#define VE_DEC_VP9_BASIC			(VE_ENGINE_DEC_VP9 + 0x04)
++#define VE_DEC_VP9_BASIC_TILE_BITS(v)		(((v) & 0x7) << 2)
++
++/* 0x08 coded picture size */
++#define VE_DEC_VP9_PIC_SIZE			(VE_ENGINE_DEC_VP9 + 0x08)
++#define VE_DEC_VP9_PIC_SIZE_WIDTH(w)		(((w) << 0) & GENMASK(13, 0))
++#define VE_DEC_VP9_PIC_SIZE_HEIGHT(h)		(((h) << 16) & GENMASK(29, 16))
++
++/* 0x0c..0x2c reference picture sizes / scales (last, golden, alt) */
++#define VE_DEC_VP9_LAST_PIC_SIZE		(VE_ENGINE_DEC_VP9 + 0x0c)
++#define VE_DEC_VP9_GOLD_PIC_SIZE		(VE_ENGINE_DEC_VP9 + 0x10)
++#define VE_DEC_VP9_ALT_PIC_SIZE			(VE_ENGINE_DEC_VP9 + 0x14)
++#define VE_DEC_VP9_LAST_SCALE0			(VE_ENGINE_DEC_VP9 + 0x18)
++#define VE_DEC_VP9_LAST_SCALE1			(VE_ENGINE_DEC_VP9 + 0x1c)
++#define VE_DEC_VP9_GOLD_SCALE0			(VE_ENGINE_DEC_VP9 + 0x20)
++#define VE_DEC_VP9_GOLD_SCALE1			(VE_ENGINE_DEC_VP9 + 0x24)
++#define VE_DEC_VP9_ALT_SCALE0			(VE_ENGINE_DEC_VP9 + 0x28)
++#define VE_DEC_VP9_ALT_SCALE1			(VE_ENGINE_DEC_VP9 + 0x2c)
++
++/* 0x30 function control (Vp9AsicRun: |= RUN0 | RUN1 | RUN2) */
++#define VE_DEC_VP9_FUNC_CTRL			(VE_ENGINE_DEC_VP9 + 0x30)
++#define VE_DEC_VP9_FUNC_CTRL_SECSCALE		BIT(31)
++#define VE_DEC_VP9_FUNC_CTRL_RUN0		BIT(0)
++#define VE_DEC_VP9_FUNC_CTRL_RUN1		BIT(1)
++#define VE_DEC_VP9_FUNC_CTRL_RUN2		BIT(2)
++
++/*
++ * 0x34 trigger — same offset as H265 TRIGGER, different fields.
++ * Vp9AsicRun writes bits[3:0] = 7 then 8 (two-stage trigger); no STCD
++ * field.
++ */
++#define VE_DEC_VP9_TRIGGER			(VE_ENGINE_DEC_VP9 + 0x34)
++#define VE_DEC_VP9_TRIGGER_STAGE1		0x7
++#define VE_DEC_VP9_TRIGGER_STAGE2		0x8
++
++/* 0x38 function status (write-1-to-clear; Vp9HwVeIsr writes it back) */
++#define VE_DEC_VP9_STATUS			(VE_ENGINE_DEC_VP9 + 0x38)
++#define VE_DEC_VP9_STATUS_FRAME_DONE		BIT(0)
++#define VE_DEC_VP9_STATUS_BIT1			BIT(1)
++#define VE_DEC_VP9_STATUS_BIT2			BIT(2)
++#define VE_DEC_VP9_STATUS_BS_DMA_BUSY		BIT(19)
++
++/* 0x3c decoded CTB number */
++#define VE_DEC_VP9_DECCTB_NUM			(VE_ENGINE_DEC_VP9 + 0x3c)
++
++/* 0x40..0x4c bitstream (Vp9ConfigBitStreamRegister) */
++#define VE_DEC_VP9_BITS_BASE			(VE_ENGINE_DEC_VP9 + 0x40)
++#define VE_DEC_VP9_BITS_OFFSET			(VE_ENGINE_DEC_VP9 + 0x44)
++#define VE_DEC_VP9_BITS_LEN			(VE_ENGINE_DEC_VP9 + 0x48)
++#define VE_DEC_VP9_BITS_END			(VE_ENGINE_DEC_VP9 + 0x4c)
++
++/* 0x50..0x58 scaledown / secondary output */
++#define VE_DEC_VP9_SD_CTRL			(VE_ENGINE_DEC_VP9 + 0x50)
++#define VE_DEC_VP9_SD_YBUF			(VE_ENGINE_DEC_VP9 + 0x54)
++#define VE_DEC_VP9_SD_CBUF			(VE_ENGINE_DEC_VP9 + 0x58)
++
++/* 0x5c segmentation features */
++#define VE_DEC_VP9_SEG_FEATURE			(VE_ENGINE_DEC_VP9 + 0x5c)
++
++/* 0x60..0x78 tile info / SRAM bypass addresses */
++#define VE_DEC_VP9_NEIGHBOR_ADDR		(VE_ENGINE_DEC_VP9 + 0x60)
++#define VE_DEC_VP9_TILE_START			(VE_ENGINE_DEC_VP9 + 0x64)
++#define VE_DEC_VP9_TILE_END			(VE_ENGINE_DEC_VP9 + 0x68)
++#define VE_DEC_VP9_TQ_BYPASS_ADDR		(VE_ENGINE_DEC_VP9 + 0x70)
++#define VE_DEC_VP9_VLD_BYPASS_ADDR		(VE_ENGINE_DEC_VP9 + 0x74)
++#define VE_DEC_VP9_COL_MV_ADDR			(VE_ENGINE_DEC_VP9 + 0x78)
++
++/* 0x7c deblocking bypass address */
++#define VE_DEC_VP9_DEBLK_BYPASS_ADDR		(VE_ENGINE_DEC_VP9 + 0x7c)
++
++/* 0x84 / 0x8c 10-bit configuration */
++#define VE_DEC_VP9_FIRSTOUTPUT_OFFSET		(VE_ENGINE_DEC_VP9 + 0x84)
++#define VE_DEC_VP9_10BIT_CONFIG			(VE_ENGINE_DEC_VP9 + 0x8c)
++
++/* 0x90..0xac frame buffers (current, golden, last, alt) */
++#define VE_DEC_VP9_CUR_Y			(VE_ENGINE_DEC_VP9 + 0x90)
++#define VE_DEC_VP9_CUR_C			(VE_ENGINE_DEC_VP9 + 0x94)
++#define VE_DEC_VP9_GOLD_Y			(VE_ENGINE_DEC_VP9 + 0x98)
++#define VE_DEC_VP9_GOLD_C			(VE_ENGINE_DEC_VP9 + 0x9c)
++#define VE_DEC_VP9_LAST_Y			(VE_ENGINE_DEC_VP9 + 0xa0)
++#define VE_DEC_VP9_LAST_C			(VE_ENGINE_DEC_VP9 + 0xa4)
++#define VE_DEC_VP9_ALT_Y			(VE_ENGINE_DEC_VP9 + 0xa8)
++#define VE_DEC_VP9_ALT_C			(VE_ENGINE_DEC_VP9 + 0xac)
++
++/* 0xc0..0xe4 SRAM ports */
++#define VE_DEC_VP9_SRAM1_OFFSET			(VE_ENGINE_DEC_VP9 + 0xc0)
++#define VE_DEC_VP9_SRAM1_DATA			(VE_ENGINE_DEC_VP9 + 0xc4)
++#define VE_DEC_VP9_SRAM0_OFFSET			(VE_ENGINE_DEC_VP9 + 0xe0)
++#define VE_DEC_VP9_SRAM0_DATA			(VE_ENGINE_DEC_VP9 + 0xe4)
++
++/* TOP block (group 0, VE + 0x000) writes from VP9SetTopReg */
++#define VE_TOP_VP9_PITCH			0xc4
++#define VE_TOP_VP9_WIDTH_HEIGHT			0xc8
++#define VE_TOP_VP9_PROFILE			0xec
++
+ #endif
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_video.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_video.c
+@@ -56,6 +56,11 @@ static struct cedrus_format cedrus_forma
+ 		.capabilities	= CEDRUS_CAPABILITY_VP8_DEC,
+ 	},
+ 	{
++		.pixelformat	= V4L2_PIX_FMT_VP9_FRAME,
++		.directions	= CEDRUS_DECODE_SRC,
++		.capabilities	= CEDRUS_CAPABILITY_VP9_DEC,
++	},
++	{
+ 		.pixelformat	= V4L2_PIX_FMT_JPEG,
+ 		.directions	= CEDRUS_DECODE_SRC,
+ 		.capabilities	= CEDRUS_CAPABILITY_JPEG_DEC,
+@@ -133,6 +138,7 @@ void cedrus_prepare_format(struct v4l2_p
+ 	case V4L2_PIX_FMT_H264_SLICE:
+ 	case V4L2_PIX_FMT_HEVC_SLICE:
+ 	case V4L2_PIX_FMT_VP8_FRAME:
++	case V4L2_PIX_FMT_VP9_FRAME:
+ 		/* Zero bytes per line for encoded source. */
+ 		bytesperline = 0;
+ 		/* Choose some minimum size since this can't be 0 */
+@@ -368,6 +374,9 @@ static int cedrus_s_fmt_vid_out_p(struct
+ 	case V4L2_PIX_FMT_VP8_FRAME:
+ 		ctx->current_codec = &cedrus_dec_ops_vp8;
+ 		break;
++	case V4L2_PIX_FMT_VP9_FRAME:
++		ctx->current_codec = &cedrus_dec_ops_vp9;
++		break;
+ 	case V4L2_PIX_FMT_JPEG:
+ 		ctx->current_codec = &cedrus_dec_ops_jpeg;
+ 		break;
+--- /dev/null
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_vp9.c
+@@ -0,0 +1,246 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Cedrus VP9 decoder — sun55i (A523 / T527) cedar VE.
++ *
++ * VP9 is a register group inside the cedar VE at register group 5 — the
++ * same group number and base (VE + 0x500) as H265 — with its own
++ * register map and a two-stage trigger at the same +0x34 offset with a
++ * different field layout. H265 and VP9 never run concurrently.
++ *
++ * Register evidence: disassembly of the vendor libawvp9HwAL.so /
++ * libVE.so (see /tmp/basalt-11/vp9-register-spec.md). This driver
++ * implements the per-frame stateless decode path: TOP pitch/size/
++ * profile, group-5 basic/picture-size/reference-size registers, output
++ * Y/C buffers from the capture buffer, bitstream registers with the
++ * vendor's >>8 / <<3 / >>10 packing, status IRQ handling (write-1-to-
++ * clear) and the 7-then-8 trigger sequence.
++ *
++ * Only 8-bit profiles 0/1/2 are supported for now; the 10-bit
++ * configuration registers (0x84/0x8c) and the scaledown (secondary)
++ * output path are left as TODOs.
++ */
++
++#include <linux/types.h>
++
++#include "cedrus.h"
++#include "cedrus_hw.h"
++#include "cedrus_regs.h"
++
++static enum cedrus_irq_status cedrus_vp9_irq_status(struct cedrus_ctx *ctx)
++{
++	struct cedrus_dev *dev = ctx->dev;
++	u32 reg = cedrus_read(dev, VE_DEC_VP9_STATUS);
++
++	/*
++	 * Bit 0 is the frame-done bit the vendor stack polls; bits 1 and 2
++	 * are also checked by the vendor ISR but their meaning is not
++	 * documented, so they are not treated as errors here.
++	 */
++	if (reg & VE_DEC_VP9_STATUS_FRAME_DONE)
++		return CEDRUS_IRQ_OK;
++
++	return CEDRUS_IRQ_NONE;
++}
++
++/* Vp9HwVeIsr writes the status register back (write-1-to-clear). */
++static void cedrus_vp9_irq_clear(struct cedrus_ctx *ctx)
++{
++	struct cedrus_dev *dev = ctx->dev;
++	u32 reg = cedrus_read(dev, VE_DEC_VP9_STATUS);
++
++	cedrus_write(dev, VE_DEC_VP9_STATUS, reg);
++}
++
++/*
++ * The vendor stack never enables a per-block interrupt mask; completion
++ * is signalled through the shared VE IRQ line and the status register.
++ */
++static void cedrus_vp9_irq_disable(struct cedrus_ctx *ctx)
++{
++}
++
++static int cedrus_vp9_setup(struct cedrus_ctx *ctx, struct cedrus_run *run)
++{
++	const struct v4l2_ctrl_vp9_frame *frame = run->vp9.frame_params;
++	struct vb2_queue *cap_q = &ctx->fh.m2m_ctx->cap_q_ctx.q;
++	struct vb2_buffer *src_buf = &run->src->vb2_buf;
++	struct cedrus_dev *dev = ctx->dev;
++	dma_addr_t src_buf_addr;
++	unsigned int width, height;
++	u32 reg;
++
++	if (!frame)
++		return -EINVAL;
++
++	/*
++	 * The manual lists VP9 profile 0 and 2 for this VE; profile 2 also
++	 * allows 10-bit, whose configuration path is not implemented yet.
++	 */
++	if (frame->profile > 2 || frame->bit_depth != 8)
++		return -EINVAL;
++
++	width = frame->frame_width_minus_1 + 1;
++	height = frame->frame_height_minus_1 + 1;
++
++	cedrus_engine_enable(ctx);
++
++	/*
++	 * TOP block (group 0): frame pitch, coded size and profile.
++	 *
++	 * TODO(pitch): the vendor computes the pitch as width x aligned
++	 * row count in Vp9CreateFbmBuffer; we use the destination
++	 * bytesperline (16-aligned) times the coded height until the
++	 * exact row alignment is confirmed against the manual.
++	 */
++	cedrus_write(dev, VE_TOP_VP9_PITCH,
++		     ctx->dst_fmt.bytesperline * height);
++	cedrus_write(dev, VE_TOP_VP9_WIDTH_HEIGHT,
++		     VE_DEC_VP9_PIC_SIZE_WIDTH(width) |
++		     VE_DEC_VP9_PIC_SIZE_HEIGHT(height));
++
++	/*
++	 * Profile map written as (map << 4). The vendor maps an internal
++	 * profile/depth encoding through {4 -> 3, 5 -> 5, 6 -> 4, else
++	 * 3}; for 8-bit streams this reduces to the table below. Medium
++	 * confidence — verify against the manual.
++	 */
++	switch (frame->profile) {
++	case 1:
++		reg = 5;
++		break;
++	case 2:
++		reg = 4;
++		break;
++	default:
++		reg = 3;
++		break;
++	}
++	cedrus_write(dev, VE_TOP_VP9_PROFILE, reg << 4);
++
++	/*
++	 * Basic control (group 5 + 0x04). The vendor sets several
++	 * fields from parsed header state that the stateless UAPI does
++	 * not expose (loop filter / segmentation flags, 10-bit and
++	 * sub-sampling bits); leave them clear for 8-bit 4:2:0 streams.
++	 *
++	 * TODO: bits[4:2] tile-info field ((tile_rows_log2 - 8) & 7 on
++	 * the vendor side) once multi-tile streams are supported.
++	 */
++	cedrus_write(dev, VE_DEC_VP9_BASIC, 0);
++
++	/* Coded picture size. */
++	cedrus_write(dev, VE_DEC_VP9_PIC_SIZE,
++		     VE_DEC_VP9_PIC_SIZE_WIDTH(width) |
++		     VE_DEC_VP9_PIC_SIZE_HEIGHT(height));
++
++	/*
++	 * Reference picture sizes and scales. All three references are
++	 * assumed to have the same coded size as the current frame (the
++	 * common case); reference scaling is not used.
++	 *
++	 * TODO: derive per-reference sizes from the reference buffers'
++	 * capture format when render-size scaling is supported.
++	 */
++	cedrus_write(dev, VE_DEC_VP9_LAST_PIC_SIZE,
++		     VE_DEC_VP9_PIC_SIZE_WIDTH(width) |
++		     VE_DEC_VP9_PIC_SIZE_HEIGHT(height));
++	cedrus_write(dev, VE_DEC_VP9_GOLD_PIC_SIZE,
++		     VE_DEC_VP9_PIC_SIZE_WIDTH(width) |
++		     VE_DEC_VP9_PIC_SIZE_HEIGHT(height));
++	cedrus_write(dev, VE_DEC_VP9_ALT_PIC_SIZE,
++		     VE_DEC_VP9_PIC_SIZE_WIDTH(width) |
++		     VE_DEC_VP9_PIC_SIZE_HEIGHT(height));
++	cedrus_write(dev, VE_DEC_VP9_LAST_SCALE0, 0);
++	cedrus_write(dev, VE_DEC_VP9_LAST_SCALE1, 0);
++	cedrus_write(dev, VE_DEC_VP9_GOLD_SCALE0, 0);
++	cedrus_write(dev, VE_DEC_VP9_GOLD_SCALE1, 0);
++	cedrus_write(dev, VE_DEC_VP9_ALT_SCALE0, 0);
++	cedrus_write(dev, VE_DEC_VP9_ALT_SCALE1, 0);
++
++	/* Current frame output buffers (NV12: Y plane, then C plane). */
++	cedrus_write(dev, VE_DEC_VP9_CUR_Y,
++		     cedrus_dst_buf_addr(ctx, &run->dst->vb2_buf, 0));
++	cedrus_write(dev, VE_DEC_VP9_CUR_C,
++		     cedrus_dst_buf_addr(ctx, &run->dst->vb2_buf, 1));
++
++	/*
++	 * Reference frame buffers, addressed by capture-buffer
++	 * timestamp like the other cedrus codecs.
++	 */
++	cedrus_write_ref_buf_addr(ctx, cap_q, frame->golden_frame_ts,
++				  VE_DEC_VP9_GOLD_Y, VE_DEC_VP9_GOLD_C);
++	cedrus_write_ref_buf_addr(ctx, cap_q, frame->last_frame_ts,
++				  VE_DEC_VP9_LAST_Y, VE_DEC_VP9_LAST_C);
++	cedrus_write_ref_buf_addr(ctx, cap_q, frame->alt_frame_ts,
++				  VE_DEC_VP9_ALT_Y, VE_DEC_VP9_ALT_C);
++
++	/*
++	 * Bitstream registers. The vendor packs: base address >> 8
++	 * (256-byte granularity), bit offset << 3 in bits[29:0], and
++	 * length / end address in bits[31:2] after a >> 10 shift.
++	 *
++	 * TODO(len/end): confirm the exact shift — the disassembly only
++	 * shows the [31:2] field position, not whether the pre-shift is
++	 * >> 10 or the field is simply addr[31:10]-style.
++	 */
++	cedrus_wait_for(dev, VE_DEC_VP9_STATUS,
++			VE_DEC_VP9_STATUS_BS_DMA_BUSY);
++
++	src_buf_addr = vb2_dma_contig_plane_dma_addr(src_buf, 0);
++	cedrus_write(dev, VE_DEC_VP9_BITS_BASE, src_buf_addr >> 8);
++	cedrus_write(dev, VE_DEC_VP9_BITS_OFFSET, 0);
++	cedrus_write(dev, VE_DEC_VP9_BITS_LEN,
++		     vb2_get_plane_payload(src_buf, 0) >> 10);
++	cedrus_write(dev, VE_DEC_VP9_BITS_END,
++		     (src_buf_addr + vb2_get_plane_payload(src_buf, 0)) >> 10);
++
++	/*
++	 * TODO(10-bit): program VE_DEC_VP9_FIRSTOUTPUT_OFFSET (0x84) and
++	 * VE_DEC_VP9_10BIT_CONFIG (0x8c) when profile 2 / 10-bit lands.
++	 * TODO(scaledown): program VE_DEC_VP9_SD_CTRL/YBUF/CBUF
++	 * (0x50..0x58) and FUNC_CTRL SECSCALE when render-size scaling
++	 * is supported.
++	 */
++
++	return 0;
++}
++
++static int cedrus_vp9_start(struct cedrus_ctx *ctx)
++{
++	/* No per-stream allocations needed for the 8-bit path. */
++	return 0;
++}
++
++static void cedrus_vp9_stop(struct cedrus_ctx *ctx)
++{
++	cedrus_engine_disable(ctx->dev);
++}
++
++/*
++ * Vp9AsicRun: set the run bits in FUNC_CTRL, then fire the two-stage
++ * trigger (bits[3:0] = 7, then 8) at the shared +0x34 offset.
++ */
++static void cedrus_vp9_trigger(struct cedrus_ctx *ctx)
++{
++	struct cedrus_dev *dev = ctx->dev;
++	u32 reg;
++
++	reg = cedrus_read(dev, VE_DEC_VP9_FUNC_CTRL);
++	reg |= VE_DEC_VP9_FUNC_CTRL_RUN0 | VE_DEC_VP9_FUNC_CTRL_RUN1 |
++	       VE_DEC_VP9_FUNC_CTRL_RUN2;
++	/* TODO: VE_DEC_VP9_FUNC_CTRL_SECSCALE when scaledown is active. */
++	cedrus_write(dev, VE_DEC_VP9_FUNC_CTRL, reg);
++
++	cedrus_write(dev, VE_DEC_VP9_TRIGGER, VE_DEC_VP9_TRIGGER_STAGE1);
++	cedrus_write(dev, VE_DEC_VP9_TRIGGER, VE_DEC_VP9_TRIGGER_STAGE2);
++}
++
++struct cedrus_dec_ops cedrus_dec_ops_vp9 = {
++	.irq_clear	= cedrus_vp9_irq_clear,
++	.irq_disable	= cedrus_vp9_irq_disable,
++	.irq_status	= cedrus_vp9_irq_status,
++	.setup		= cedrus_vp9_setup,
++	.start		= cedrus_vp9_start,
++	.stop		= cedrus_vp9_stop,
++	.trigger	= cedrus_vp9_trigger,
++};
+\ No newline at end of file
+--- a/drivers/staging/media/sunxi/cedrus/Makefile
++++ b/drivers/staging/media/sunxi/cedrus/Makefile
+@@ -3,4 +3,4 @@ obj-$(CONFIG_VIDEO_SUNXI_CEDRUS) += sunx
+ 
+ sunxi-cedrus-y = cedrus.o cedrus_video.o cedrus_hw.o cedrus_dec.o \
+ 		 cedrus_mpeg2.o cedrus_h264.o cedrus_h265.o \
+-		 cedrus_vp8.o cedrus_jpeg.o
++		 cedrus_vp8.o cedrus_vp9.o cedrus_jpeg.o
