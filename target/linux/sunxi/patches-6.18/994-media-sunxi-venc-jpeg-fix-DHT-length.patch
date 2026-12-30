@@ -1,0 +1,20 @@
+--- a/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_jpeg.c
++++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_jpeg.c
+@@ -323,7 +323,7 @@ static unsigned int jpeg_build_header(u8
+ 	/* DHT luma DC (0x00) + AC (0x10) */
+ 	jpeg_put_marker(p, M_DHT);
+ 	p += 2;
+-	jpeg_put_be16(p, 2 * 16 + 1 + 12);
++	jpeg_put_be16(p, 210);
+ 	p += 2;
+ 	*p++ = 0x00;
+ 	memcpy(p, jpeg_std_luma_dc, 16);
+@@ -339,7 +339,7 @@ static unsigned int jpeg_build_header(u8
+ 	/* DHT chroma DC (0x01) + AC (0x11) */
+ 	jpeg_put_marker(p, M_DHT);
+ 	p += 2;
+-	jpeg_put_be16(p, 2 * 16 + 1 + 12);
++	jpeg_put_be16(p, 210);
+ 	p += 2;
+ 	*p++ = 0x01;
+ 	memcpy(p, jpeg_std_chroma_dc, 16);
