@@ -1,0 +1,38 @@
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
+@@ -128,6 +128,8 @@
+ /* VE TOP block: module select word at TOP+0x00, bit 5 = JPEG [V]. */
+ #define VE_TOP_BASE			0x800	/* [V] ve_plat_sun55iw6.h */
+ #define VE_TOP_CTRL			(VE_TOP_BASE + 0x00) /* [V] "top reg 0x00" */
++#define VE_TOP_RESET			(VE_TOP_BASE + 0x04) /* [V] BSP top reset bits 0/4 */
++#define VE_TOP_CLR			(VE_TOP_BASE + 0x1c) /* [V] bit8/10 cleared for JPEG */
+ #define VE_TOP_SEL_JPEG		(0x1 << 5)	/* [V] libVE 0x3e2c orr #0x20 */
+ 
+ /* JPEG max decoded size per A523 manual: 64 megapixel snapshot cap is
+@@ -289,6 +291,16 @@ static int cedrus_jpeg_setup(struct cedr
+ 		return -EINVAL;
+ 	if (!w || !h) return -EINVAL;
+ 
++	/* BSP pulses the top reset bits 0/4 when enabling the VE clocks,
++	 * and setTopRegistersJpeg clears TOP+0x1c bits 8/10. Do the same
++	 * before programming DECJPEG. */
++	reg = cedrus_read(dev, VE_TOP_RESET);
++	cedrus_write(dev, VE_TOP_RESET, reg | 0x11);
++	reg = cedrus_read(dev, VE_TOP_RESET);
++	cedrus_write(dev, VE_TOP_RESET, reg & ~0x11);
++	reg = cedrus_read(dev, VE_TOP_CLR);
++	cedrus_write(dev, VE_TOP_CLR, reg & ~((1U << 8) | (1U << 10)));
++
+ 	/* Quant FIFO: luma table flagged 0x4000, then chroma. [V-lib] */
+ 	for (i = 0; i < 64; i++)
+ 		cedrus_write(dev, VE_JPEG_QTBL_FIFO,
+@@ -339,8 +351,7 @@ static void cedrus_jpeg_trigger(struct c
+ 	u32 reg = cedrus_read(dev, VE_TOP_CTRL);
+ 
+ 	cedrus_write(dev, VE_TOP_CTRL,
+-		     VE_MODE_REC_WR_MODE_2MB | VE_MODE_DDR_MODE_BW_128 |
+-		     VE_TOP_SEL_JPEG | (reg & ~VE_MODE_DISABLED));
++		     (reg & ~BIT(22)) | BIT(21) | VE_TOP_SEL_JPEG);
+ 	/* 0x14 = decode control bits 7/8 plus irq enables. [V-lib] */
+ 	cedrus_write(dev, VE_JPEG_INT_CTRL,
+ 		     VE_JPEG_CTRL_BITS | VE_JPEG_INT_MASK);
