@@ -1,0 +1,204 @@
+From 46ed109e7d93c40e2e9fd87322e8228fcf0b50fb Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Sun, 20 Dec 2026 03:51:35 +0100
+Subject: media: cedrus: add sun55i variant, VE clock override
+ and DTS enable
+
+OpenWrt 6.18 adaptation: the ve node here comes from patch 970 and has no
+power-domains property; the hunk is adjusted accordingly (no power-domain
+line touched).
+
+Port the sun55i VE support from the T527 cedrus port (../cedrus-t527,
+BSP 5.15 based) onto mainline cedrus:
+
+- New CEDRUS_CAPABILITY_NO_SRAM bit (BIT(6); BIT(5) is taken by
+  H265_10_DEC in mainline) and a sun55i_cedrus_variant for the
+  "allwinner,sunxi-cedar-ve" compatible (A523 and T527/sun55iw3):
+  UNTILED + MPEG2/H264/H265/VP8 dec, 792 MHz mod clock.
+- cedrus_hw_probe: skip sunxi_sram_claim() when NO_SRAM is set; apply
+  the new clk_hz module param (cedrus_clk_hz_override) as an optional
+  VE mod clock override at clk_set_rate().
+- DTS: enable the existing ve node in sun55i-a523.dtsi and rename its
+  clock-names from the vendor "bus_ve"/"ve"/"mbus_ve" to the names the
+  cedrus driver consumes ("ahb", "mod", "ram"; CLK_MBUS_VE serves as
+  the third clock).
+
+The T527 BSP also enabled the second VE MBUS master (VE_MBUS1,
+master 3) via sunxi_enable_device_iommu(3, true). That call is left
+out here as a TODO: the sun55i (A523) IOMMU master IDs are not
+documented for the VE in sun55i-iommu.c and the iommus property is
+still missing from the node, so it cannot be added yet.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ .../arm64/boot/dts/allwinner/sun55i-a523.dtsi | 13 ++++--
+ drivers/staging/media/sunxi/cedrus/cedrus.c   | 31 +++++++++++++
+ drivers/staging/media/sunxi/cedrus/cedrus.h   |  4 ++
+ .../staging/media/sunxi/cedrus/cedrus_hw.c    | 43 +++++++++++++++----
+ 4 files changed, 79 insertions(+), 12 deletions(-)
+
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
+@@ -1620,11 +1620,18 @@ pcie: pcie@4800000 {
+ 			reg = <0x01c0e000 0x1000>, <0x03000000 0x10>;
+ 			interrupts = <GIC_SPI 120 IRQ_TYPE_LEVEL_HIGH>;
+ 			clocks = <&ccu CLK_BUS_VE>, <&ccu CLK_VE>, <&ccu CLK_MBUS_VE>;
+-			/* CLK_MBUS_VE (75) == vendor CLK_VE_MBUS_GATE (ve mbus gate) */
+-			clock-names = "bus_ve", "ve", "mbus_ve";
++			/* The cedrus driver consumes "ahb", "mod" and "ram";
++			 * CLK_MBUS_VE (75, == vendor CLK_VE_MBUS_GATE) serves as
++			 * the third clock.
++			 */
++			clock-names = "ahb", "mod", "ram";
+ 			resets = <&ccu RST_BUS_VE>;
+ 			reset-names = "reset_ve";
+-			status = "disabled";
++			/* TODO: add iommus once the VE master ID and the
++			 * second cell of the sun55i IOMMU specifier are
++			 * confirmed (see sun55i-iommu.c master ID notes).
++			 */
++			status = "okay";
+ 		};
+ 
+ 		r_ccu: clock-controller@7010000 {
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.c
+@@ -653,6 +653,21 @@ static const struct cedrus_variant sun50
+ 	.mod_rate	= 600000000,
+ };
+ 
++/*
++ * Allwinner sun55i SoCs (A523, T527/sun55iw3) share the "allwinner,
++ * sunxi-cedar-ve" compatible. The VE has no internal SRAM usable for
++ * decode (NO_SRAM) and runs at 792 MHz per the BSP.
++ */
++static const struct cedrus_variant sun55i_cedrus_variant = {
++	.capabilities	= CEDRUS_CAPABILITY_UNTILED |
++			  CEDRUS_CAPABILITY_MPEG2_DEC |
++			  CEDRUS_CAPABILITY_H264_DEC |
++			  CEDRUS_CAPABILITY_H265_DEC |
++			  CEDRUS_CAPABILITY_VP8_DEC |
++			  CEDRUS_CAPABILITY_NO_SRAM,
++	.mod_rate	= 792000000,
++};
++
+ static const struct of_device_id cedrus_dt_match[] = {
+ 	{
+ 		.compatible = "allwinner,sun4i-a10-video-engine",
+@@ -698,6 +713,10 @@ static const struct of_device_id cedrus_
+ 		.compatible = "allwinner,sun50i-h6-video-engine",
+ 		.data = &sun50i_h6_cedrus_variant,
+ 	},
++	{
++		.compatible = "allwinner,sunxi-cedar-ve",
++		.data = &sun55i_cedrus_variant,
++	},
+ 	{ /* sentinel */ }
+ };
+ MODULE_DEVICE_TABLE(of, cedrus_dt_match);
+@@ -718,6 +737,18 @@ static struct platform_driver cedrus_dri
+ };
+ module_platform_driver(cedrus_driver);
+ 
++/*
++ * Optional VE mod clock override. When 0 (default) the per-variant
++ * mod_rate from cedrus_variant is applied. When non-zero this rate is
++ * requested instead — useful to validate the silicon ceiling above the
++ * conservative BSP value. Read at probe time only. Pass with
++ *   modprobe sunxi_cedrus clk_hz=720000000
++ */
++unsigned long cedrus_clk_hz_override;
++EXPORT_SYMBOL_GPL(cedrus_clk_hz_override);
++module_param_named(clk_hz, cedrus_clk_hz_override, ulong, 0444);
++MODULE_PARM_DESC(clk_hz, "Override VE mod clock rate in Hz (0 = use variant default)");
++
+ MODULE_LICENSE("GPL v2");
+ MODULE_AUTHOR("Florent Revest <florent.revest@free-electrons.com>");
+ MODULE_AUTHOR("Paul Kocialkowski <paul.kocialkowski@bootlin.com>");
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.h
+@@ -26,6 +26,9 @@
+ #include <linux/platform_device.h>
+ #include <linux/workqueue.h>
+ 
++/* Optional VE mod clock override, set via the clk_hz module param. */
++extern unsigned long cedrus_clk_hz_override;
++
+ #define CEDRUS_NAME			"cedrus"
+ 
+ #define CEDRUS_CAPABILITY_UNTILED	BIT(0)
+@@ -34,6 +37,7 @@
+ #define CEDRUS_CAPABILITY_MPEG2_DEC	BIT(3)
+ #define CEDRUS_CAPABILITY_VP8_DEC	BIT(4)
+ #define CEDRUS_CAPABILITY_H265_10_DEC	BIT(5)
++#define CEDRUS_CAPABILITY_NO_SRAM	BIT(6)
+ 
+ enum cedrus_irq_status {
+ 	CEDRUS_IRQ_NONE,
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
+@@ -273,11 +273,13 @@ int cedrus_hw_probe(struct cedrus_dev *d
+ 		return ret;
+ 	}
+ 
+-	ret = sunxi_sram_claim(dev->dev);
+-	if (ret) {
+-		dev_err(dev->dev, "Failed to claim SRAM\n");
++	if (!(dev->capabilities & CEDRUS_CAPABILITY_NO_SRAM)) {
++		ret = sunxi_sram_claim(dev->dev);
++		if (ret) {
++			dev_err(dev->dev, "Failed to claim SRAM\n");
+ 
+-		goto err_mem;
++			goto err_mem;
++		}
+ 	}
+ 
+ 	dev->ahb_clk = devm_clk_get(dev->dev, "ahb");
+@@ -320,11 +322,25 @@ int cedrus_hw_probe(struct cedrus_dev *d
+ 		goto err_sram;
+ 	}
+ 
+-	ret = clk_set_rate(dev->mod_clk, variant->mod_rate);
+-	if (ret) {
+-		dev_err(dev->dev, "Failed to set clock rate\n");
+-
+-		goto err_sram;
++	{
++		/* Optional VE mod clock override via the cedrus.clk_hz module
++		 * param — exported from cedrus.c. 0 = use variant default.
++		 */
++		unsigned long rate = cedrus_clk_hz_override ?
++				     cedrus_clk_hz_override :
++				     variant->mod_rate;
++
++		ret = clk_set_rate(dev->mod_clk, rate);
++		if (ret) {
++			dev_err(dev->dev,
++				"Failed to set VE clock rate %lu Hz: %d\n",
++				rate, ret);
++			goto err_sram;
++		}
++		dev_info(dev->dev,
++			 "VE mod clock requested %lu Hz, got %lu Hz%s\n",
++			 rate, clk_get_rate(dev->mod_clk),
++			 cedrus_clk_hz_override ? " (clk_hz override)" : "");
+ 	}
+ 
+ 	pm_runtime_enable(dev->dev);
+@@ -334,6 +350,15 @@ int cedrus_hw_probe(struct cedrus_dev *d
+ 			goto err_pm;
+ 	}
+ 
++	/*
++	 * TODO: the T527 BSP also enables the second VE MBUS master
++	 * (VE_MBUS1, master 3, MC reference reads) via
++	 * sunxi_enable_device_iommu(3, true). The sun55i (A523) IOMMU
++	 * master IDs are not documented for the VE and the DTS iommus
++	 * property is still missing, so the extra master enable is left
++	 * out until the master ID is confirmed.
++	 */
++
+ 	return 0;
+ 
+ err_pm:

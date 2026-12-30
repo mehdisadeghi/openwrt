@@ -1,0 +1,28 @@
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Sun, 20 Dec 2026 14:20:00 +0100
+Subject: media: cedrus: sun55i: enable H265 10-bit decode
+
+The A523/T527 VE decodes HEVC Main/Main10 up to 4K@60 (A523 user manual
+chapter 5). Mainline cedrus already has the 10-bit setup code and the
+extra 2-bit capture plane sizing; advertise the capability in the
+sun55i variant so Main10 streams are accepted.
+
+The capture queue still exposes 8-bit NV12/NV12_32L32 formats, so the
+output is truncated to 8-bit until a 10-bit V4L2 capture format is wired
+up; GStreamer's v4l2slh265dec decodes Main10 bitstreams with this patch.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ drivers/staging/media/sunxi/cedrus/cedrus.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.c
+@@ -663,6 +663,7 @@ static const struct cedrus_variant sun55
+ 			  CEDRUS_CAPABILITY_MPEG2_DEC |
+ 			  CEDRUS_CAPABILITY_H264_DEC |
+ 			  CEDRUS_CAPABILITY_H265_DEC |
++			  CEDRUS_CAPABILITY_H265_10_DEC |
+ 			  CEDRUS_CAPABILITY_VP8_DEC |
+ 			  CEDRUS_CAPABILITY_NO_SRAM,
+ 	.mod_rate	= 792000000,

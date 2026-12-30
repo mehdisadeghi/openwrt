@@ -1,0 +1,277 @@
+From 11377cee8fdb9d3cf25744c87106a7aec58b0b0b Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Sun, 20 Dec 2026 03:52:46 +0100
+Subject: [PATCH 07/11] media: cedrus: sun55i buffer, DMA and format quirks
+
+Port the T527 buffer/DMA/quirk changes from ../cedrus-t527 (BSP 5.15
+based) onto mainline cedrus:
+
+- Capture (decoded output) queue switches from vb2_dma_contig to
+  vb2_dma_sg memops (Kconfig selects VIDEOBUF2_DMA_SG); the
+  cedrus_buf_addr() helper now derives the DMA address from the
+  sg_table. Source buffers stay dma-contig.
+- cedrus_dst_format_set(): set SECONDARY_OUT_FMT_EXT to match the
+  primary linear format and write CHROMA_BUF_LEN with the EXT select;
+  the tiled case now also writes primary chroma length and line
+  strides. Without this, MC reference reads interpret linear NV12
+  storage as tiled and P/B frames get garbage motion compensation.
+- Defer v4l2_ctrl_request_complete() to the IRQ handler (new
+  ctx->current_req) so userspace poll only returns once the frame is
+  decoded; the error path in cedrus_device_run() completes it inline.
+- H264: skip DPB position 0 (the sun55i VE treats sram_byte=0 in
+  REF_LIST as "no ref"); force MIXED_RAM intrapred/dblk buffers for
+  all widths when NO_SRAM is set; re-apply the destination format
+  after cedrus_engine_enable(), which resets the format registers.
+- MPEG2: same post-engine_enable dst format re-apply.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ drivers/staging/media/sunxi/cedrus/Kconfig    |  1 +
+ drivers/staging/media/sunxi/cedrus/cedrus.h   |  8 +++-
+ .../staging/media/sunxi/cedrus/cedrus_dec.c   | 12 ++++--
+ .../staging/media/sunxi/cedrus/cedrus_h264.c  | 26 +++++++++++--
+ .../staging/media/sunxi/cedrus/cedrus_hw.c    | 39 ++++++++++++++++++-
+ .../staging/media/sunxi/cedrus/cedrus_mpeg2.c |  6 +++
+ .../staging/media/sunxi/cedrus/cedrus_video.c |  2 +-
+ 7 files changed, 82 insertions(+), 12 deletions(-)
+
+--- a/drivers/staging/media/sunxi/cedrus/Kconfig
++++ b/drivers/staging/media/sunxi/cedrus/Kconfig
+@@ -8,6 +8,7 @@ config VIDEO_SUNXI_CEDRUS
+ 	select MEDIA_CONTROLLER
+ 	select SUNXI_SRAM
+ 	select VIDEOBUF2_DMA_CONTIG
++	select VIDEOBUF2_DMA_SG
+ 	select V4L2_MEM2MEM_DEV
+ 	help
+ 	  Support for the VPU found in Allwinner SoCs, also known as the Cedar
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.h
+@@ -21,7 +21,9 @@
+ #include <media/v4l2-mem2mem.h>
+ #include <media/videobuf2-v4l2.h>
+ #include <media/videobuf2-dma-contig.h>
++#include <media/videobuf2-dma-sg.h>
+ 
++#include <linux/scatterlist.h>
+ #include <linux/iopoll.h>
+ #include <linux/platform_device.h>
+ #include <linux/workqueue.h>
+@@ -128,6 +130,9 @@ struct cedrus_ctx {
+ 	struct v4l2_ctrl_handler	hdl;
+ 	struct v4l2_ctrl		**ctrls;
+ 
++	/* Saved request, completed in the IRQ handler after HW finish. */
++	struct media_request		*current_req;
++
+ 	union {
+ 		struct {
+ 			void		*pic_info_buf;
+@@ -233,7 +238,8 @@ static inline dma_addr_t cedrus_buf_addr
+ 					 struct v4l2_pix_format *pix_fmt,
+ 					 unsigned int plane)
+ {
+-	dma_addr_t addr = vb2_dma_contig_plane_dma_addr(buf, 0);
++	struct sg_table *sgt = vb2_dma_sg_plane_desc(buf, 0);
++	dma_addr_t addr = sg_dma_address(sgt->sgl);
+ 
+ 	return addr + (pix_fmt ? (dma_addr_t)pix_fmt->bytesperline *
+ 	       pix_fmt->height * plane : 0);
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_dec.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_dec.c
+@@ -99,10 +99,11 @@ void cedrus_device_run(void *priv)
+ 		v4l2_err(&ctx->dev->v4l2_dev,
+ 			 "Failed to setup decoding job: %d\n", error);
+ 
+-	/* Complete request(s) controls if needed. */
+-
+-	if (src_req)
+-		v4l2_ctrl_request_complete(src_req, &ctx->hdl);
++	/*
++	 * Defer request completion to the IRQ handler (after HW finishes)
++	 * so userspace poll only returns once the frame is decoded.
++	 */
++	ctx->current_req = src_req;
+ 
+ 	/* Trigger decoding if setup went well, bail out otherwise. */
+ 	if (!error) {
+@@ -112,6 +113,9 @@ void cedrus_device_run(void *priv)
+ 
+ 		ctx->current_codec->trigger(ctx);
+ 	} else {
++		if (src_req)
++			v4l2_ctrl_request_complete(src_req, &ctx->hdl);
++		ctx->current_req = NULL;
+ 		v4l2_m2m_buf_done_and_job_finish(ctx->dev->m2m_dev,
+ 						 ctx->fh.m2m_ctx,
+ 						 VB2_BUF_STATE_ERROR);
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_h264.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_h264.c
+@@ -134,7 +134,11 @@ static int cedrus_write_frame_list(struc
+ 	if (output >= 0)
+ 		position = output;
+ 	else
+-		position = find_first_zero_bit(&used_dpbs, CEDRUS_H264_FRAME_NUM);
++		/* Skip position 0: the sun55i VE appears to treat sram_byte=0
++		 * in REF_LIST as "no ref" / NULL. Any ref pointing to position 0
++		 * fails MC. Reserve position 0 unused; assign from 1 upward.
++		 */
++		position = find_next_zero_bit(&used_dpbs, CEDRUS_H264_FRAME_NUM, 1);
+ 
+ 	output_buf = vb2_to_cedrus_buffer(&run->dst->vb2_buf);
+ 	output_buf->codec.h264.position = position;
+@@ -366,7 +370,12 @@ static void cedrus_set_params(struct ced
+ 		     VE_H264_VLD_ADDR_FIRST | VE_H264_VLD_ADDR_VALID |
+ 		     VE_H264_VLD_ADDR_LAST);
+ 
+-	if (ctx->src_fmt.width > 2048) {
++	if (ctx->src_fmt.width > 2048 ||
++	    (dev->capabilities & CEDRUS_CAPABILITY_NO_SRAM)) {
++		/*
++		 * The sun55i VE has no internal SRAM for intrapred/dblk —
++		 * force MIXED_RAM (DRAM-backed) for all widths.
++		 */
+ 		cedrus_write(dev, VE_BUF_CTRL,
+ 			     VE_BUF_CTRL_INTRAPRED_MIXED_RAM |
+ 			     VE_BUF_CTRL_DBLK_MIXED_RAM);
+@@ -523,6 +532,12 @@ static int cedrus_h264_setup(struct cedr
+ 
+ 	cedrus_engine_enable(ctx);
+ 
++	/* The sun55i VE: engine_enable appears to reset format regs.
++	 * Re-apply destination format AFTER engine_enable so MC has
++	 * correct chroma/stride config for ref reads.
++	 */
++	cedrus_dst_format_set(dev, &ctx->dst_fmt);
++
+ 	cedrus_write(dev, VE_H264_SDROT_CTRL, 0);
+ 	cedrus_write(dev, VE_H264_EXTRA_BUFFER1,
+ 		     ctx->codec.h264.pic_info_buf_dma);
+@@ -590,10 +605,13 @@ static int cedrus_h264_start(struct cedr
+ 		goto err_pic_buf;
+ 	}
+ 
+-	if (ctx->src_fmt.width > 2048) {
++	if (ctx->src_fmt.width > 2048 ||
++	    (dev->capabilities & CEDRUS_CAPABILITY_NO_SRAM)) {
+ 		/*
+ 		 * Formulas for deblock and intra prediction buffer sizes
+-		 * are taken from CedarX source.
++		 * are taken from CedarX source. Also allocated
++		 * unconditionally on the sun55i VE (NO_SRAM) since no
++		 * internal SRAM is available.
+ 		 */
+ 
+ 		ctx->codec.h264.deblk_buf_size =
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
+@@ -83,6 +83,7 @@ void cedrus_dst_format_set(struct cedrus
+ 	unsigned int height = fmt->height;
+ 	u32 chroma_size;
+ 	u32 reg;
++	u32 sec;
+ 
+ 	switch (fmt->pixelformat) {
+ 	case V4L2_PIX_FMT_NV12:
+@@ -94,19 +95,34 @@ void cedrus_dst_format_set(struct cedrus
+ 		switch (fmt->pixelformat) {
+ 		case V4L2_PIX_FMT_NV12:
+ 			reg = VE_PRIMARY_OUT_FMT_NV12;
++			sec = VE_SECONDARY_OUT_FMT_EXT_NV12;
+ 			break;
+ 		case V4L2_PIX_FMT_NV21:
+ 			reg = VE_PRIMARY_OUT_FMT_NV21;
++			sec = VE_SECONDARY_OUT_FMT_EXT_NV21;
+ 			break;
+ 		case V4L2_PIX_FMT_YUV420:
+ 			reg = VE_PRIMARY_OUT_FMT_YU12;
++			sec = VE_SECONDARY_OUT_FMT_EXT_YU12;
+ 			break;
+ 		case V4L2_PIX_FMT_YVU420:
+ 		default:
+ 			reg = VE_PRIMARY_OUT_FMT_YV12;
++			sec = VE_SECONDARY_OUT_FMT_EXT_YV12;
+ 			break;
+ 		}
+-		cedrus_write(dev, VE_PRIMARY_OUT_FMT, reg);
++
++		/*
++		 * Set SECONDARY_OUT_FMT_EXT (used for inter-frame ref reads)
++		 * to match the primary format, and point CHROMA_BUF_LEN bits
++		 * 31..30 at the EXT bits. Without this the secondary defaults
++		 * to TILED_32 and ref reads interpret linear storage as tiled
++		 * = garbage motion comp on all P/B frames.
++		 */
++		cedrus_write(dev, VE_PRIMARY_OUT_FMT, reg | sec);
++
++		reg = (chroma_size / 2) | VE_SECONDARY_OUT_FMT_EXT;
++		cedrus_write(dev, VE_CHROMA_BUF_LEN, reg);
+ 
+ 		reg = chroma_size / 2;
+ 		cedrus_write(dev, VE_PRIMARY_CHROMA_BUF_LEN, reg);
+@@ -118,12 +134,21 @@ void cedrus_dst_format_set(struct cedrus
+ 		break;
+ 	case V4L2_PIX_FMT_NV12_32L32:
+ 	default:
++		chroma_size = ALIGN(width, 16) * ALIGN(height, 16) / 2;
++
+ 		reg = VE_PRIMARY_OUT_FMT_TILED_32_NV12;
+ 		cedrus_write(dev, VE_PRIMARY_OUT_FMT, reg);
+ 
+-		reg = VE_SECONDARY_OUT_FMT_TILED_32_NV12;
++		reg = VE_SECONDARY_OUT_FMT_TILED_32_NV12 |
++		      VE_CHROMA_BUF_LEN_SDRT(chroma_size / 2);
+ 		cedrus_write(dev, VE_CHROMA_BUF_LEN, reg);
+ 
++		cedrus_write(dev, VE_PRIMARY_CHROMA_BUF_LEN, chroma_size / 2);
++
++		reg = VE_PRIMARY_FB_LINE_STRIDE_LUMA(ALIGN(width, 16)) |
++		      VE_PRIMARY_FB_LINE_STRIDE_CHROMA(ALIGN(width, 16));
++		cedrus_write(dev, VE_PRIMARY_FB_LINE_STRIDE, reg);
++
+ 		break;
+ 	}
+ }
+@@ -161,6 +186,16 @@ static irqreturn_t cedrus_irq(int irq, v
+ 	else
+ 		state = VB2_BUF_STATE_DONE;
+ 
++	/*
++	 * Complete the request AFTER HW finishes, so userspace poll
++	 * returns only once the frame is actually decoded. This prevents
++	 * the next frame's device_run from overwriting VE registers while
++	 * the current frame is still in progress.
++	 */
++	if (ctx->current_req)
++		v4l2_ctrl_request_complete(ctx->current_req, &ctx->hdl);
++	ctx->current_req = NULL;
++
+ 	v4l2_m2m_buf_done_and_job_finish(ctx->dev->m2m_dev, ctx->fh.m2m_ctx,
+ 					 state);
+ 
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_mpeg2.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_mpeg2.c
+@@ -68,6 +68,12 @@ static int cedrus_mpeg2_setup(struct ced
+ 	/* Activate MPEG engine. */
+ 	cedrus_engine_enable(ctx);
+ 
++	/* The sun55i VE: engine_enable resets format regs. Re-apply
++	 * destination format AFTER engine_enable so SECONDARY out format
++	 * (used by MC for inter-frame ref reads) is correct.
++	 */
++	cedrus_dst_format_set(dev, &ctx->dst_fmt);
++
+ 	/* Set intra quantisation matrix. */
+ 	matrix = quantisation->intra_quantiser_matrix;
+ 	for (i = 0; i < 64; i++) {
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_video.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_video.c
+@@ -612,7 +612,7 @@ int cedrus_queue_init(void *priv, struct
+ 	dst_vq->drv_priv = ctx;
+ 	dst_vq->buf_struct_size = sizeof(struct cedrus_buffer);
+ 	dst_vq->ops = &cedrus_qops;
+-	dst_vq->mem_ops = &vb2_dma_contig_memops;
++	dst_vq->mem_ops = &vb2_dma_sg_memops;
+ 	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+ 	dst_vq->lock = &ctx->dev->dev_mutex;
+ 	dst_vq->dev = ctx->dev->dev;

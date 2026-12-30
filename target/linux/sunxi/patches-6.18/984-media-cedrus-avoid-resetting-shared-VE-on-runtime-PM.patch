@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Sun, 20 Dec 2026 13:55:00 +0100
+Subject: [PATCH] media: cedrus: avoid resetting shared VE on runtime PM
+
+On the shared sun55i VE, the decoder runtime suspend/resume must not
+assert or pulse the shared VE reset line while the encoder may be
+active: doing so kills the encoder's in-flight frame and causes
+encode timeouts during concurrent decode+encode. Use deassert-only on
+resume and skip assert on suspend for the shared NO_SRAM VE.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
+@@ -358,7 +358,13 @@ int cedrus_hw_suspend(struct device *dev
+ 	clk_disable_unprepare(dev->mod_clk);
+ 	clk_disable_unprepare(dev->ahb_clk);
+ 
+-	reset_control_assert(dev->rstc);
++	/*
++	 * On the shared sun55i VE the encoder may still be active while the
++	 * decoder runtime-suspends; asserting the shared reset line would wipe
++	 * the encoder's in-flight frame. Only reset on single-driver variants.
++	 */
++	if (!(dev->capabilities & CEDRUS_CAPABILITY_NO_SRAM))
++		reset_control_assert(dev->rstc);
+ 
+ 	return 0;
+ }
+@@ -368,7 +374,10 @@ int cedrus_hw_resume(struct device *devi
+ 	struct cedrus_dev *dev = dev_get_drvdata(device);
+ 	int ret;
+ 
+-	ret = reset_control_reset(dev->rstc);
++	if (dev->capabilities & CEDRUS_CAPABILITY_NO_SRAM)
++		ret = reset_control_deassert(dev->rstc);
++	else
++		ret = reset_control_reset(dev->rstc);
+ 	if (ret) {
+ 		dev_err(dev->dev, "Failed to apply reset\n");
+ 

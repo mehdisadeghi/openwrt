@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Sun, 20 Dec 2026 12:55:00 +0100
+Subject: [PATCH] media: sunxi-venc: clear VE SRAM boot-mode bit on A523/T527
+
+On A523/T527 the SRAM controller boot-mode bit at 0x03000004[24]
+keeps the VE SRAM assigned to the boot loader and the first access to
+the VE register block stalls the interconnect until the watchdog resets
+the board. Clear the bit (and the 0x03000000 bit 0 as the vendor
+cedar-ve driver does) before enabling the encoder's runtime PM.
+
+Map the VE system-config range as the second DT resource, matching the
+existing ve node.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+--- a/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc.c
++++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc.c
+@@ -116,6 +116,36 @@ err_rst:
+ 	return ret;
+ }
+ 
++/*
++ * Clear the SRAM boot-mode bit so the VE owns its SRAM. The vendor
++ * cedar-ve driver does the equivalent in set_sys_cfg_by_self(); without
++ * it the first VE register access stalls the interconnect on A523/T527.
++ */
++static void sunxi_venc_sys_cfg_init(struct sunxi_venc_dev *dev)
++{
++	struct resource *res;
++	void __iomem *syscfg;
++	u32 val;
++
++	res = platform_get_resource(dev->pdev, IORESOURCE_MEM, 1);
++	if (!res)
++		return;
++
++	syscfg = devm_ioremap(dev->dev, res->start, resource_size(res));
++	if (!syscfg) {
++		dev_warn(dev->dev, "Failed to map VE system config registers\n");
++		return;
++	}
++
++	val = readl(syscfg + 0x4);
++	val &= ~BIT(24);
++	writel(val, syscfg + 0x4);
++
++	val = readl(syscfg);
++	val &= ~BIT(0);
++	writel(val, syscfg);
++}
++
+ int sunxi_venc_hw_probe(struct sunxi_venc_dev *dev)
+ {
+ 	struct resource *res;
+@@ -159,6 +189,8 @@ int sunxi_venc_hw_probe(struct sunxi_ven
+ 		return -ENOMEM;
+ 	}
+ 
++	sunxi_venc_sys_cfg_init(dev);
++
+ 	/* Encoder IRQ is wired in M1; M0 runs without it. */
+ 	dev->irq = platform_get_irq_optional(dev->pdev, 0);
+ 
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
+@@ -1643,7 +1643,7 @@ pcie: pcie@4800000 {
+ 		 */
+ 		venc: video-encoder@1c0e000 {
+ 			compatible = "allwinner,sunxi-venc-h264";
+-			reg = <0x01c0e000 0x1000>;
++			reg = <0x01c0e000 0x1000>, <0x03000000 0x10>;
+ 			clocks = <&ccu CLK_BUS_VE>, <&ccu CLK_VE>, <&ccu CLK_MBUS_VE>;
+ 			clock-names = "ahb", "mod", "ram";
+ 			resets = <&ccu RST_BUS_VE>;

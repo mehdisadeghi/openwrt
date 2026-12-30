@@ -1,0 +1,299 @@
+From 7319286ecf3ae6cd1a7c9fd46b772f46d3de515c Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Sun, 20 Dec 2026 03:53:05 +0100
+Subject: [PATCH 08/11] media: cedrus: VE-sharing hooks for the sunxi-venc
+ encoder
+
+Port the VE-sharing changes from ../sunxi-venc-t527/cedrus (T527 BSP
+based) onto mainline cedrus. The A523/T527 VE is one hardware engine
+shared by the decoder and the poll-mode sunxi-venc encoder:
+
+- sunxi_ve_sem counting semaphore serialises VE ownership; claimed in
+  cedrus_device_run() (with cedrus_dec_inflight set) and released in
+  cedrus_irq() or the watchdog.
+- Encoder hand-off on the shared IRQ line: cedrus_irq() pre-reads and
+  w1c-acks VE_AVC_STATUS; if cedrus_enc_inflight is armed it stores the
+  status in sunxi_venc_last_status and completes sunxi_venc_done.
+  Stray AVC IRQs during a decode return IRQ_HANDLED so genirq does not
+  mask the line ("nobody cared"). The AVC_STATUS read/w1c and encoder
+  hand-off run *before* the decode-watchdog cancel_delayed_work check:
+  an encoder IRQ never arms the watchdog, so an early check would bail
+  out with AVC_STATUS latched and the shared VE IRQ line asserted.
+- sunxi_ve_irq_disable()/enable() let the encoder mask the shared line
+  for the duration of an encode.
+- The existing 2000 ms watchdog_work now also completes the deferred
+  request and releases the semaphore, replacing the reference's
+  separate 250 ms timer + reset workqueue (mainline already has a
+  watchdog with a full reset).
+
+Adaptation notes: mainline v4l2_m2m_ops has no .device_release hook, so
+the reference's cedrus_device_release() sem-drain (down/up to wait for
+an in-flight IRQ before ctx teardown) has no direct counterpart; the
+NULL-ctx path in cedrus_irq() covers the release race instead.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+ drivers/staging/media/sunxi/cedrus/cedrus.h   |  22 +++
+ .../staging/media/sunxi/cedrus/cedrus_dec.c   |  12 ++
+ .../staging/media/sunxi/cedrus/cedrus_hw.c    | 137 +++++++++++++++++++-
+ 3 files changed, 168 insertions(+), 3 deletions(-)
+
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.h
+@@ -27,6 +27,8 @@
+ #include <linux/iopoll.h>
+ #include <linux/platform_device.h>
+ #include <linux/workqueue.h>
++#include <linux/completion.h>
++#include <linux/atomic.h>
+ 
+ /* Optional VE mod clock override, set via the clk_hz module param. */
+ extern unsigned long cedrus_clk_hz_override;
+@@ -216,6 +218,26 @@ extern struct cedrus_dec_ops cedrus_dec_
+ extern struct cedrus_dec_ops cedrus_dec_ops_h265;
+ extern struct cedrus_dec_ops cedrus_dec_ops_vp8;
+ 
++/*
++ * Shared with sunxi-venc: the encoder pre-arms cedrus_enc_inflight and
++ * waits on sunxi_venc_done. cedrus_irq signals the completion when the
++ * AVC engine asserts its done bit on the shared VE IRQ line; the
++ * captured status word lives in sunxi_venc_last_status so the encoder
++ * can detect the SUCCESS vs. DONE bits (cedrus_irq w1c-clears them
++ * before returning).
++ */
++extern atomic_t cedrus_enc_inflight;
++extern struct completion sunxi_venc_done;
++extern u32 sunxi_venc_last_status;
++
++/* VE ownership semaphore, claimed by cedrus_device_run(). */
++extern struct semaphore sunxi_ve_sem;
++extern atomic_t cedrus_dec_inflight;
++
++/* VE IRQ line masking for the poll-mode sunxi-venc encoder. */
++void sunxi_ve_irq_disable(void);
++void sunxi_ve_irq_enable(void);
++
+ static inline void cedrus_write(struct cedrus_dev *dev, u32 reg, u32 val)
+ {
+ 	writel(val, dev->base + reg);
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_dec.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_dec.c
+@@ -18,6 +18,9 @@
+ #include <media/v4l2-event.h>
+ #include <media/v4l2-mem2mem.h>
+ 
++#include <linux/atomic.h>
++#include <linux/semaphore.h>
++
+ #include "cedrus.h"
+ #include "cedrus_dec.h"
+ #include "cedrus_hw.h"
+@@ -30,6 +33,15 @@ void cedrus_device_run(void *priv)
+ 	struct media_request *src_req;
+ 	int error;
+ 
++	/* Claim the shared VE engine — blocks until a running encode ends. */
++	down(&sunxi_ve_sem);
++	/*
++	 * Mark decode as in-flight so cedrus_irq's stale-ctx path knows to
++	 * release the sem we just claimed. Cleared in cedrus_irq before
++	 * up().
++	 */
++	atomic_set(&cedrus_dec_inflight, 1);
++
+ 	run.src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
+ 	run.dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+ 
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
+@@ -22,6 +22,7 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
++#include <linux/semaphore.h>
+ #include <linux/soc/sunxi/sunxi_sram.h>
+ 
+ #include <media/videobuf2-core.h>
+@@ -31,6 +32,69 @@
+ #include "cedrus_hw.h"
+ #include "cedrus_regs.h"
+ 
++/*
++ * The sun55i (A523/T527) VE is a single hardware engine shared by the
++ * cedrus decoder and the sunxi-venc encoder. This counting semaphore
++ * serialises VE ownership: a decode and an encode must never program
++ * the engine concurrently. It is held by cedrus from device_run() until
++ * the completion IRQ, and by sunxi-venc for the duration of one
++ * (synchronous, poll-mode) encode.
++ */
++DEFINE_SEMAPHORE(sunxi_ve_sem, 1);
++EXPORT_SYMBOL_GPL(sunxi_ve_sem);
++
++/*
++ * Tracks whether cedrus_device_run() has claimed sunxi_ve_sem and is
++ * still waiting for the completion IRQ. Set to 1 right after down(),
++ * cleared by cedrus_irq() before up(). Lets the stale-ctx path know
++ * whether it owes an up() — calling up() unconditionally would corrupt
++ * the semaphore count when cedrus_irq() fires from a stray AVC
++ * interrupt with no decode pending.
++ */
++atomic_t cedrus_dec_inflight = ATOMIC_INIT(0);
++EXPORT_SYMBOL_GPL(cedrus_dec_inflight);
++
++/*
++ * Encoder side of the shared VE IRQ line. sunxi-venc has no DT IRQ of
++ * its own — the AVC engine asserts on the cedrus-owned IRQ. The encoder
++ * pre-arms cedrus_enc_inflight before triggering, then waits on
++ * sunxi_venc_done. cedrus_irq() captures the AVC status word and
++ * signals the completion so the encoder can read VLE_LENGTH after the
++ * wait.
++ */
++atomic_t cedrus_enc_inflight = ATOMIC_INIT(0);
++EXPORT_SYMBOL_GPL(cedrus_enc_inflight);
++
++DECLARE_COMPLETION(sunxi_venc_done);
++EXPORT_SYMBOL_GPL(sunxi_venc_done);
++
++u32 sunxi_venc_last_status;
++EXPORT_SYMBOL_GPL(sunxi_venc_last_status);
++
++/*
++ * The VE interrupt line belongs to cedrus. The poll-mode sunxi-venc
++ * encoder still makes the AVC engine assert it on encode-done, and
++ * cedrus_irq() cannot clear an interrupt with no decode in flight —
++ * left unhandled it storms and the kernel disables the line ("irq N:
++ * nobody cared"), killing decode. The encoder masks the line for the
++ * duration of an encode via these helpers.
++ */
++static int cedrus_ve_irq = -1;
++
++void sunxi_ve_irq_disable(void)
++{
++	if (cedrus_ve_irq > 0)
++		disable_irq(cedrus_ve_irq);
++}
++EXPORT_SYMBOL_GPL(sunxi_ve_irq_disable);
++
++void sunxi_ve_irq_enable(void)
++{
++	if (cedrus_ve_irq > 0)
++		enable_irq(cedrus_ve_irq);
++}
++EXPORT_SYMBOL_GPL(sunxi_ve_irq_enable);
++
+ int cedrus_engine_enable(struct cedrus_ctx *ctx)
+ {
+ 	u32 reg = 0;
+@@ -161,8 +225,39 @@ static irqreturn_t cedrus_irq(int irq, v
+ 	enum cedrus_irq_status status;
+ 
+ 	/*
++	 * Read + w1c-ack any latched AVC_STATUS bits up front. The AVC
++	 * engine asserts the shared VE IRQ line whenever it finishes an
++	 * encode; cedrus does not otherwise care about those bits.
++	 * Capturing the value lets the encoder-completion dispatch below
++	 * report SUCCESS / DONE bits back to sunxi-venc before the kernel
++	 * clears them.
++	 */
++	{
++		u32 avc_status = cedrus_read(dev, VE_AVC_STATUS);
++
++		cedrus_write(dev, VE_AVC_STATUS, avc_status);
++
++		/*
++		 * If sunxi-venc pre-armed cedrus_enc_inflight before
++		 * triggering its encode, this IRQ is the encode-done signal
++		 * it is waiting for. Hand off the status word and complete;
++		 * the encoder will read VLE_LENGTH and validate after
++		 * wait_for_completion returns.
++		 */
++		if (atomic_xchg(&cedrus_enc_inflight, 0)) {
++			sunxi_venc_last_status = avc_status;
++			complete(&sunxi_venc_done);
++			return IRQ_HANDLED;
++		}
++	}
++
++	/*
+ 	 * If cancel_delayed_work returns false it means watchdog already
+-	 * executed and finished the job.
++	 * executed and finished the job. This check must run *after* the
++	 * AVC_STATUS read/w1c and encoder hand-off above: an encoder IRQ
++	 * never arms the decode watchdog, so checking it first would make
++	 * the handler return with AVC_STATUS still latched, leaving the
++	 * shared VE IRQ line asserted (IRQ storm).
+ 	 */
+ 	if (!cancel_delayed_work(&dev->watchdog_work))
+ 		return IRQ_HANDLED;
+@@ -171,12 +266,29 @@ static irqreturn_t cedrus_irq(int irq, v
+ 	if (!ctx) {
+ 		v4l2_err(&dev->v4l2_dev,
+ 			 "Instance released before the end of transaction\n");
++		/*
++		 * ctx released during an in-flight decode (cleanup race) —
++		 * cedrus_dec_inflight == 1, so we owe an up(). A stray IRQ
++		 * from a finished encode has dec_inflight == 0; do NOT up()
++		 * — the sem isn't held by us. AVC_STATUS was already acked
++		 * above so the shared IRQ line is low.
++		 */
++		if (atomic_xchg(&cedrus_dec_inflight, 0))
++			up(&sunxi_ve_sem);
+ 		return IRQ_NONE;
+ 	}
+ 
+ 	status = ctx->current_codec->irq_status(ctx);
+-	if (status == CEDRUS_IRQ_NONE)
+-		return IRQ_NONE;
++	if (status == CEDRUS_IRQ_NONE) {
++		/*
++		 * Stray AVC IRQ while a decode is pending: AVC_STATUS was
++		 * already acked above. Decode is still in flight — do NOT
++		 * touch inflight or sem. Return IRQ_HANDLED so genirq does
++		 * not count this as spurious (which would eventually mask
++		 * the line via "nobody cared").
++		 */
++		return IRQ_HANDLED;
++	}
+ 
+ 	ctx->current_codec->irq_disable(ctx);
+ 	ctx->current_codec->irq_clear(ctx);
+@@ -187,6 +299,14 @@ static irqreturn_t cedrus_irq(int irq, v
+ 		state = VB2_BUF_STATE_DONE;
+ 
+ 	/*
++	 * HW transaction done — clear the in-flight flag *before* up() so
++	 * a subsequent stray IRQ doesn't observe (inflight==1,
++	 * sem==released).
++	 */
++	atomic_set(&cedrus_dec_inflight, 0);
++	up(&sunxi_ve_sem);
++
++	/*
+ 	 * Complete the request AFTER HW finishes, so userspace poll
+ 	 * returns only once the frame is actually decoded. This prevents
+ 	 * the next frame's device_run from overwriting VE registers while
+@@ -216,6 +336,16 @@ void cedrus_watchdog(struct work_struct
+ 
+ 	v4l2_err(&dev->v4l2_dev, "frame processing timed out!\n");
+ 	reset_control_reset(dev->rstc);
++	if (ctx->current_req) {
++		v4l2_ctrl_request_complete(ctx->current_req, &ctx->hdl);
++		ctx->current_req = NULL;
++	}
++	/*
++	 * The completion IRQ never fired; release the shared engine so the
++	 * encoder (and the next decode) are not wedged in down().
++	 */
++	if (atomic_xchg(&cedrus_dec_inflight, 0))
++		up(&sunxi_ve_sem);
+ 	v4l2_m2m_buf_done_and_job_finish(ctx->dev->m2m_dev, ctx->fh.m2m_ctx,
+ 					 VB2_BUF_STATE_ERROR);
+ }
+@@ -293,6 +423,7 @@ int cedrus_hw_probe(struct cedrus_dev *d
+ 	irq_dec = platform_get_irq(dev->pdev, 0);
+ 	if (irq_dec <= 0)
+ 		return irq_dec;
++	cedrus_ve_irq = irq_dec;
+ 	ret = devm_request_irq(dev->dev, irq_dec, cedrus_irq,
+ 			       0, dev_name(dev->dev), dev);
+ 	if (ret) {

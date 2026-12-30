@@ -1,0 +1,2181 @@
+From cd11a7e6d063f0fc5f4526cd7e85f0649bdfffda Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Sun, 20 Dec 2026 04:10:31 +0100
+Subject: [PATCH 09/11] media: sunxi-venc: add stateful H264 M2M encoder driver
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Port the open-source sunxi-venc encoder from ../sunxi-venc-t527/sunxi-venc
+(T527 BSP, 5.15) onto this tree, following the phase1-venc-port-plan and
+kernel-patches 0010-0019. Stateful V4L2 memory-to-memory H264 encoder for
+the AVC encode engine of the Allwinner Video Engine: NV12 in, Annex-B H264
+out, driver-side leaky-bucket rate control, HW bit-writer SPS/PPS/slice
+headers, shared-VE completion via the cedrus hooks added in 7319286ecf3a
+(sunxi_ve_sem, cedrus_enc_inflight, sunxi_venc_done, sunxi_venc_last_status).
+
+Mainline 7.4 API adaptations vs. the 5.15 source:
+
+- Kconfig: drop "depends on VIDEO_V4L2" — the symbol no longer exists in
+  7.4; cedrus depends on VIDEO_DEV only.
+- v4l2_m2m_buf_copy_metadata(): 6.18 still has the third argument (copy_frame_flags); pass false.
+- v4l2_fh_add()/v4l2_fh_del(): now take the struct file.
+- platform_driver .remove: returns void.
+- vb2_ops: .wait_prepare/.wait_finish removed; vb2_queue
+  .min_buffers_needed removed (the V4L2_CID_MIN_BUFFERS_FOR_OUTPUT control
+  registered in sunxi_venc_ctrls.c covers the minimum-buffer contract).
+
+Known carried-over limitations (unchanged from the source, see the plan):
+single global completion (one in-flight encode), CCU ioremap reset
+workaround (VENC_CCU_RST_BUS_VE), non-exclusive ioremap of the VE region
+shared with cedrus, no DT IRQ of its own.
+
+Provenance: original driver for this project; register semantics
+reverse-engineered from the vendor libvenc_h264.so trace (see
+sunxi_venc_regs.h header). SPDX GPL-2.0 present in all files; no
+copyright holder line added (not yet attributed upstream).
+---
+ drivers/staging/media/sunxi/Kconfig           |   1 +
+ drivers/staging/media/sunxi/Makefile          |   1 +
+ .../staging/media/sunxi/sunxi-venc/Kconfig    |  16 +
+ .../staging/media/sunxi/sunxi-venc/Makefile   |   4 +
+ .../media/sunxi/sunxi-venc/sunxi_venc.c       | 465 ++++++++++++++
+ .../media/sunxi/sunxi-venc/sunxi_venc.h       | 163 +++++
+ .../media/sunxi/sunxi-venc/sunxi_venc_ctrls.c | 181 ++++++
+ .../media/sunxi/sunxi-venc/sunxi_venc_h264.c  | 593 ++++++++++++++++++
+ .../media/sunxi/sunxi-venc/sunxi_venc_regs.h  | 103 +++
+ .../media/sunxi/sunxi-venc/sunxi_venc_video.c | 559 +++++++++++++++++
+ 10 files changed, 2086 insertions(+)
+ create mode 100644 drivers/staging/media/sunxi/sunxi-venc/Kconfig
+ create mode 100644 drivers/staging/media/sunxi/sunxi-venc/Makefile
+ create mode 100644 drivers/staging/media/sunxi/sunxi-venc/sunxi_venc.c
+ create mode 100644 drivers/staging/media/sunxi/sunxi-venc/sunxi_venc.h
+ create mode 100644 drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_ctrls.c
+ create mode 100644 drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_h264.c
+ create mode 100644 drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_regs.h
+ create mode 100644 drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_video.c
+
+--- a/drivers/staging/media/sunxi/Kconfig
++++ b/drivers/staging/media/sunxi/Kconfig
+@@ -13,5 +13,6 @@ if VIDEO_SUNXI
+ 
+ source "drivers/staging/media/sunxi/cedrus/Kconfig"
+ source "drivers/staging/media/sunxi/sun6i-isp/Kconfig"
++source "drivers/staging/media/sunxi/sunxi-venc/Kconfig"
+ 
+ endif
+--- a/drivers/staging/media/sunxi/Makefile
++++ b/drivers/staging/media/sunxi/Makefile
+@@ -1,3 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0
+ obj-$(CONFIG_VIDEO_SUNXI_CEDRUS)	+= cedrus/
+ obj-$(CONFIG_VIDEO_SUN6I_ISP)		+= sun6i-isp/
++obj-$(CONFIG_VIDEO_SUNXI_VENC)		+= sunxi-venc/
+--- /dev/null
++++ b/drivers/staging/media/sunxi/sunxi-venc/Kconfig
+@@ -0,0 +1,16 @@
++# SPDX-License-Identifier: GPL-2.0
++config VIDEO_SUNXI_VENC
++	tristate "Allwinner sunxi H264 hardware encoder driver"
++	depends on VIDEO_DEV
++	depends on HAS_DMA
++	depends on OF
++	select MEDIA_CONTROLLER
++	select VIDEOBUF2_DMA_CONTIG
++	select V4L2_MEM2MEM_DEV
++	help
++	  Support for the H264 encode engine of the Allwinner T527 Video
++	  Engine. Exposes a stateful V4L2 memory-to-memory encoder: raw NV12
++	  frames in, coded H264 bitstream out.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called sunxi-venc.
+--- /dev/null
++++ b/drivers/staging/media/sunxi/sunxi-venc/Makefile
+@@ -0,0 +1,4 @@
++# SPDX-License-Identifier: GPL-2.0
++obj-$(CONFIG_VIDEO_SUNXI_VENC) += sunxi-venc.o
++
++sunxi-venc-y = sunxi_venc.o sunxi_venc_video.o sunxi_venc_h264.o sunxi_venc_ctrls.o
+--- /dev/null
++++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc.c
+@@ -0,0 +1,465 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Allwinner sunxi H264 hardware encoder driver.
++ *
++ * Stateful V4L2 M2M encoder for the AVC encode engine of the Allwinner T527
++ * Video Engine. Path B of the T527 hardware-video project.
++ *
++ * The VE register block is shared with the cedrus decoder driver, so the
++ * registers are mapped with devm_ioremap() (no exclusive region request).
++ * Concurrent decode+encode is not supported in this version.
++ */
++
++#include <linux/clk.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_device.h>
++#include <linux/platform_device.h>
++#include <linux/pm.h>
++#include <linux/pm_runtime.h>
++#include <linux/reset.h>
++
++#include <media/v4l2-device.h>
++#include <media/v4l2-ioctl.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-mem2mem.h>
++
++#include "sunxi_venc.h"
++
++#include <linux/semaphore.h>
++
++extern struct semaphore sunxi_ve_sem;
++extern void sunxi_ve_irq_disable(void);
++extern void sunxi_ve_irq_enable(void);
++
++/*
++ * The VE reset line is held exclusively by the cedrus decoder driver, so this
++ * driver cannot request it through the reset framework (dev->rstc stays NULL).
++ * Deassert RST_BUS_VE directly via the CCU instead — same workaround the
++ * cedar_ve BSP encoder uses (userpatches patch 0010).
++ */
++#define VENC_CCU_RST_BUS_VE		(0x02001000 + 0x069c)
++#define VENC_CCU_RST_BUS_VE_BIT		BIT(16)
++
++static void sunxi_venc_ccu_deassert_ve(struct sunxi_venc_dev *dev)
++{
++	void __iomem *ccu;
++
++	if (dev->rstc)
++		return;
++
++	ccu = ioremap(VENC_CCU_RST_BUS_VE, 4);
++	if (!ccu) {
++		dev_warn(dev->dev, "Failed to map CCU reset register\n");
++		return;
++	}
++
++	writel(readl(ccu) | VENC_CCU_RST_BUS_VE_BIT, ccu);
++	iounmap(ccu);
++}
++
++/* ---- hardware bring-up ---- */
++
++int sunxi_venc_hw_suspend(struct device *device)
++{
++	struct sunxi_venc_dev *dev = dev_get_drvdata(device);
++
++	clk_disable_unprepare(dev->ram_clk);
++	clk_disable_unprepare(dev->mod_clk);
++	clk_disable_unprepare(dev->ahb_clk);
++
++	reset_control_assert(dev->rstc);
++
++	return 0;
++}
++
++int sunxi_venc_hw_resume(struct device *device)
++{
++	struct sunxi_venc_dev *dev = dev_get_drvdata(device);
++	int ret;
++
++	ret = reset_control_deassert(dev->rstc);
++	if (ret) {
++		dev_err(dev->dev, "Failed to deassert reset\n");
++		return ret;
++	}
++	sunxi_venc_ccu_deassert_ve(dev);
++
++	ret = clk_prepare_enable(dev->ahb_clk);
++	if (ret) {
++		dev_err(dev->dev, "Failed to enable AHB clock\n");
++		goto err_rst;
++	}
++
++	ret = clk_prepare_enable(dev->mod_clk);
++	if (ret) {
++		dev_err(dev->dev, "Failed to enable MOD clock\n");
++		goto err_ahb_clk;
++	}
++
++	ret = clk_prepare_enable(dev->ram_clk);
++	if (ret) {
++		dev_err(dev->dev, "Failed to enable RAM clock\n");
++		goto err_mod_clk;
++	}
++
++	return 0;
++
++err_mod_clk:
++	clk_disable_unprepare(dev->mod_clk);
++err_ahb_clk:
++	clk_disable_unprepare(dev->ahb_clk);
++err_rst:
++	reset_control_assert(dev->rstc);
++
++	return ret;
++}
++
++int sunxi_venc_hw_probe(struct sunxi_venc_dev *dev)
++{
++	struct resource *res;
++
++	dev->ahb_clk = devm_clk_get(dev->dev, "ahb");
++	if (IS_ERR(dev->ahb_clk))
++		return dev_err_probe(dev->dev, PTR_ERR(dev->ahb_clk),
++				     "Failed to get AHB clock\n");
++
++	dev->mod_clk = devm_clk_get(dev->dev, "mod");
++	if (IS_ERR(dev->mod_clk))
++		return dev_err_probe(dev->dev, PTR_ERR(dev->mod_clk),
++				     "Failed to get MOD clock\n");
++
++	dev->ram_clk = devm_clk_get(dev->dev, "ram");
++	if (IS_ERR(dev->ram_clk))
++		return dev_err_probe(dev->dev, PTR_ERR(dev->ram_clk),
++				     "Failed to get RAM clock\n");
++
++	/*
++	 * The VE reset line is held exclusively by the cedrus decoder driver,
++	 * so it cannot be requested here (even a shared request is rejected
++	 * against an exclusive holder). dev->rstc stays NULL —
++	 * reset_control_assert()/deassert() are NULL-safe no-ops. M1 adds the
++	 * CCU reset workaround (ioremap RST_BUS_VE directly) for the encode path.
++	 */
++	dev->rstc = NULL;
++
++	/*
++	 * The VE register block is shared with the cedrus decoder, which
++	 * already owns the memory region. Map it without an exclusive
++	 * request so both drivers can coexist.
++	 */
++	res = platform_get_resource(dev->pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return -EINVAL;
++
++	dev->base = devm_ioremap(dev->dev, res->start, resource_size(res));
++	if (!dev->base) {
++		dev_err(dev->dev, "Failed to map registers\n");
++		return -ENOMEM;
++	}
++
++	/* Encoder IRQ is wired in M1; M0 runs without it. */
++	dev->irq = platform_get_irq_optional(dev->pdev, 0);
++
++	pm_runtime_enable(dev->dev);
++
++	return 0;
++}
++
++void sunxi_venc_hw_remove(struct sunxi_venc_dev *dev)
++{
++	pm_runtime_disable(dev->dev);
++	if (!pm_runtime_status_suspended(dev->dev))
++		sunxi_venc_hw_suspend(dev->dev);
++}
++
++/* ---- M2M ---- */
++
++/*
++ * M2: encode one frame. Take one raw buffer off the OUTPUT queue and one
++ * coded buffer off the CAPTURE queue, run the hardware encode, and report the
++ * coded byte count. Frame type (IDR / P) follows the GOP pattern.
++ */
++static void sunxi_venc_device_run(void *priv)
++{
++	struct sunxi_venc_ctx *ctx = priv;
++	struct vb2_v4l2_buffer *src, *dst;
++	bool is_idr;
++	int bytes;
++
++	src = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
++	dst = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
++
++	if (!src || !dst) {
++		if (src)
++			v4l2_m2m_buf_done(src, VB2_BUF_STATE_ERROR);
++		if (dst)
++			v4l2_m2m_buf_done(dst, VB2_BUF_STATE_ERROR);
++		v4l2_m2m_job_finish(ctx->dev->m2m_dev, ctx->fh.m2m_ctx);
++		return;
++	}
++
++	v4l2_m2m_buf_copy_metadata(src, dst, false);
++
++	is_idr = sunxi_venc_h264_frame_is_idr(ctx);
++	/* Claim the shared VE engine for this encode (see cedrus_hw.c). */
++	down(&sunxi_ve_sem);
++	/*
++	 * (M1) sunxi-venc no longer masks the cedrus VE IRQ around encode:
++	 * the encode now WAITS on cedrus_irq via sunxi_venc_done completion
++	 * (cedrus_irq dispatches encode-done back to us when cedrus_enc_inflight
++	 * is set). sunxi_ve_irq_disable/enable helpers stay in cedrus_hw.c
++	 * for any future diagnostic caller, but are intentionally not invoked
++	 * on the encode hot path.
++	 */
++	bytes = sunxi_venc_h264_encode(ctx, &src->vb2_buf, &dst->vb2_buf);
++	up(&sunxi_ve_sem);
++	if (bytes < 0) {
++		vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
++		v4l2_m2m_buf_done(src, VB2_BUF_STATE_ERROR);
++		v4l2_m2m_buf_done(dst, VB2_BUF_STATE_ERROR);
++	} else {
++		vb2_set_plane_payload(&dst->vb2_buf, 0, bytes);
++		dst->flags &= ~(V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
++				V4L2_BUF_FLAG_BFRAME);
++		dst->flags |= is_idr ? V4L2_BUF_FLAG_KEYFRAME
++				     : V4L2_BUF_FLAG_PFRAME;
++		v4l2_m2m_buf_done(src, VB2_BUF_STATE_DONE);
++		v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
++		ctx->frame_num++;
++	}
++
++	v4l2_m2m_job_finish(ctx->dev->m2m_dev, ctx->fh.m2m_ctx);
++}
++
++static const struct v4l2_m2m_ops sunxi_venc_m2m_ops = {
++	.device_run	= sunxi_venc_device_run,
++};
++
++/* ---- file ops ---- */
++
++static int sunxi_venc_open(struct file *file)
++{
++	struct sunxi_venc_dev *dev = video_drvdata(file);
++	struct sunxi_venc_ctx *ctx;
++	int ret;
++
++	if (mutex_lock_interruptible(&dev->dev_mutex))
++		return -ERESTARTSYS;
++
++	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++	if (!ctx) {
++		ret = -ENOMEM;
++		goto err_unlock;
++	}
++
++	v4l2_fh_init(&ctx->fh, video_devdata(file));
++	file->private_data = &ctx->fh;
++	ctx->dev = dev;
++
++	/* H264 encoder controls (bitrate, GOP, QP, profile/level, entropy). */
++	ret = sunxi_venc_ctrls_setup(ctx);
++	if (ret)
++		goto err_free;
++
++	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(dev->m2m_dev, ctx,
++					    &sunxi_venc_queue_init);
++	if (IS_ERR(ctx->fh.m2m_ctx)) {
++		ret = PTR_ERR(ctx->fh.m2m_ctx);
++		goto err_ctrls;
++	}
++
++	/* Default formats: 320x240 NV12 in, H264 out. */
++	ctx->src_fmt.pixelformat = V4L2_PIX_FMT_NV12;
++	ctx->src_fmt.width = 320;
++	ctx->src_fmt.height = 240;
++	sunxi_venc_prepare_format(&ctx->src_fmt);
++
++	ctx->dst_fmt.pixelformat = V4L2_PIX_FMT_H264;
++	ctx->dst_fmt.width = ctx->src_fmt.width;
++	ctx->dst_fmt.height = ctx->src_fmt.height;
++	sunxi_venc_prepare_format(&ctx->dst_fmt);
++
++	v4l2_fh_add(&ctx->fh, file);
++
++	mutex_unlock(&dev->dev_mutex);
++
++	return 0;
++
++err_ctrls:
++	v4l2_ctrl_handler_free(&ctx->hdl);
++err_free:
++	kfree(ctx);
++err_unlock:
++	mutex_unlock(&dev->dev_mutex);
++
++	return ret;
++}
++
++static int sunxi_venc_release(struct file *file)
++{
++	struct sunxi_venc_dev *dev = video_drvdata(file);
++	struct sunxi_venc_ctx *ctx = container_of(file->private_data,
++						  struct sunxi_venc_ctx, fh);
++
++	mutex_lock(&dev->dev_mutex);
++
++	v4l2_fh_del(&ctx->fh, file);
++	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
++	v4l2_ctrl_handler_free(&ctx->hdl);
++	v4l2_fh_exit(&ctx->fh);
++	kfree(ctx);
++
++	mutex_unlock(&dev->dev_mutex);
++
++	return 0;
++}
++
++static const struct v4l2_file_operations sunxi_venc_fops = {
++	.owner		= THIS_MODULE,
++	.open		= sunxi_venc_open,
++	.release	= sunxi_venc_release,
++	.poll		= v4l2_m2m_fop_poll,
++	.unlocked_ioctl	= video_ioctl2,
++	.mmap		= v4l2_m2m_fop_mmap,
++};
++
++static const struct video_device sunxi_venc_video_device = {
++	.name		= SUNXI_VENC_NAME,
++	.vfl_dir	= VFL_DIR_M2M,
++	.fops		= &sunxi_venc_fops,
++	.ioctl_ops	= &sunxi_venc_ioctl_ops,
++	.minor		= -1,
++	.release	= video_device_release_empty,
++	.device_caps	= V4L2_CAP_VIDEO_M2M | V4L2_CAP_STREAMING,
++};
++
++/* ---- platform driver ---- */
++
++static int sunxi_venc_probe(struct platform_device *pdev)
++{
++	struct sunxi_venc_dev *dev;
++	struct video_device *vfd;
++	int ret;
++
++	dev = devm_kzalloc(&pdev->dev, sizeof(*dev), GFP_KERNEL);
++	if (!dev)
++		return -ENOMEM;
++
++	platform_set_drvdata(pdev, dev);
++	dev->vfd = sunxi_venc_video_device;
++	dev->dev = &pdev->dev;
++	dev->pdev = pdev;
++
++	ret = sunxi_venc_hw_probe(dev);
++	if (ret) {
++		dev_err(&pdev->dev, "Failed to probe hardware\n");
++		return ret;
++	}
++
++	mutex_init(&dev->dev_mutex);
++
++	ret = v4l2_device_register(&pdev->dev, &dev->v4l2_dev);
++	if (ret) {
++		dev_err(&pdev->dev, "Failed to register V4L2 device\n");
++		goto err_hw;
++	}
++
++	vfd = &dev->vfd;
++	vfd->lock = &dev->dev_mutex;
++	vfd->v4l2_dev = &dev->v4l2_dev;
++	video_set_drvdata(vfd, dev);
++
++	dev->m2m_dev = v4l2_m2m_init(&sunxi_venc_m2m_ops);
++	if (IS_ERR(dev->m2m_dev)) {
++		v4l2_err(&dev->v4l2_dev, "Failed to initialize V4L2 M2M device\n");
++		ret = PTR_ERR(dev->m2m_dev);
++		goto err_v4l2;
++	}
++
++	dev->mdev.dev = &pdev->dev;
++	strscpy(dev->mdev.model, SUNXI_VENC_NAME, sizeof(dev->mdev.model));
++	strscpy(dev->mdev.bus_info, "platform:" SUNXI_VENC_NAME,
++		sizeof(dev->mdev.bus_info));
++	media_device_init(&dev->mdev);
++	dev->v4l2_dev.mdev = &dev->mdev;
++
++	ret = video_register_device(vfd, VFL_TYPE_VIDEO, 0);
++	if (ret) {
++		v4l2_err(&dev->v4l2_dev, "Failed to register video device\n");
++		goto err_m2m;
++	}
++
++	v4l2_info(&dev->v4l2_dev, "Device registered as /dev/video%d\n",
++		  vfd->num);
++
++	ret = v4l2_m2m_register_media_controller(dev->m2m_dev, vfd,
++						 MEDIA_ENT_F_PROC_VIDEO_ENCODER);
++	if (ret) {
++		v4l2_err(&dev->v4l2_dev,
++			 "Failed to initialize M2M media controller\n");
++		goto err_video;
++	}
++
++	ret = media_device_register(&dev->mdev);
++	if (ret) {
++		v4l2_err(&dev->v4l2_dev, "Failed to register media device\n");
++		goto err_m2m_mc;
++	}
++
++	return 0;
++
++err_m2m_mc:
++	v4l2_m2m_unregister_media_controller(dev->m2m_dev);
++err_video:
++	video_unregister_device(&dev->vfd);
++err_m2m:
++	v4l2_m2m_release(dev->m2m_dev);
++err_v4l2:
++	v4l2_device_unregister(&dev->v4l2_dev);
++err_hw:
++	sunxi_venc_hw_remove(dev);
++
++	return ret;
++}
++
++static void sunxi_venc_remove(struct platform_device *pdev)
++{
++	struct sunxi_venc_dev *dev = platform_get_drvdata(pdev);
++
++	if (media_devnode_is_registered(dev->mdev.devnode)) {
++		media_device_unregister(&dev->mdev);
++		v4l2_m2m_unregister_media_controller(dev->m2m_dev);
++		media_device_cleanup(&dev->mdev);
++	}
++
++	v4l2_m2m_release(dev->m2m_dev);
++	video_unregister_device(&dev->vfd);
++	v4l2_device_unregister(&dev->v4l2_dev);
++	sunxi_venc_hw_remove(dev);
++}
++
++static const struct of_device_id sunxi_venc_dt_match[] = {
++	{ .compatible = "allwinner,sunxi-venc-h264" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, sunxi_venc_dt_match);
++
++static const struct dev_pm_ops sunxi_venc_pm_ops = {
++	SET_RUNTIME_PM_OPS(sunxi_venc_hw_suspend, sunxi_venc_hw_resume, NULL)
++};
++
++static struct platform_driver sunxi_venc_driver = {
++	.probe	= sunxi_venc_probe,
++	.remove	= sunxi_venc_remove,
++	.driver	= {
++		.name		= SUNXI_VENC_NAME,
++		.of_match_table	= sunxi_venc_dt_match,
++		.pm		= &sunxi_venc_pm_ops,
++	},
++};
++module_platform_driver(sunxi_venc_driver);
++
++MODULE_LICENSE("GPL v2");
++MODULE_DESCRIPTION("Allwinner sunxi H264 hardware encoder driver");
+--- /dev/null
++++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc.h
+@@ -0,0 +1,163 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Allwinner sunxi H264 hardware encoder driver.
++ *
++ * Stateful V4L2 memory-to-memory encoder: raw NV12 frames in the OUTPUT
++ * queue, coded H264 bitstream out the CAPTURE queue. Targets the AVC encode
++ * engine of the Allwinner T527 Video Engine.
++ *
++ * Path B of the T527 hardware-video project. See the project plan and
++ * path-a-cedar-bsp-enc/VE_REG_TRACE.md for the hardware register details.
++ */
++
++#ifndef _SUNXI_VENC_H_
++#define _SUNXI_VENC_H_
++
++#include <linux/platform_device.h>
++
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-mem2mem.h>
++#include <media/videobuf2-v4l2.h>
++#include <media/videobuf2-dma-contig.h>
++
++#define SUNXI_VENC_NAME		"sunxi-venc"
++
++#define SUNXI_VENC_MIN_WIDTH	16U
++#define SUNXI_VENC_MIN_HEIGHT	16U
++#define SUNXI_VENC_MAX_WIDTH	3840U
++#define SUNXI_VENC_MAX_HEIGHT	2160U
++
++/* Queue direction a format is valid for. */
++#define SUNXI_VENC_FMT_OUTPUT	BIT(0)	/* raw input  */
++#define SUNXI_VENC_FMT_CAPTURE	BIT(1)	/* coded output */
++
++struct sunxi_venc_fmt {
++	u32	pixelformat;
++	u32	directions;
++};
++
++struct sunxi_venc_dev {
++	struct v4l2_device	v4l2_dev;
++	struct video_device	vfd;
++	struct media_device	mdev;
++	struct platform_device	*pdev;
++	struct device		*dev;
++	struct v4l2_m2m_dev	*m2m_dev;
++
++	/* Device file mutex */
++	struct mutex		dev_mutex;
++
++	void __iomem		*base;
++
++	struct clk		*mod_clk;
++	struct clk		*ahb_clk;
++	struct clk		*ram_clk;
++	struct reset_control	*rstc;
++
++	int			irq;
++};
++
++/*
++ * Per-encode scratch buffer the VE writes during a frame. dma_alloc_coherent
++ * memory; the dma_addr_t is the IOMMU IOVA programmed into the VE address
++ * registers (AVC block: iova >> 8; ISP block: full iova).
++ */
++struct sunxi_venc_buf {
++	void		*cpu;
++	dma_addr_t	dma;
++	size_t		size;
++};
++
++/*
++ * Encode parameters, fed by the V4L2 control handler (sunxi_venc_ctrls.c).
++ * H264 profile/level/entropy affect the SPS/PPS and only take effect at the
++ * start of a stream; bitrate / QP / GOP are consumed per frame.
++ */
++struct sunxi_venc_params {
++	unsigned int	gop_size;	/* frames between IDRs */
++	unsigned int	bitrate;	/* target bitrate, bits/s (0 = fixed QP) */
++	unsigned int	framerate;	/* fps, for rate-control budgeting */
++	bool		cbr;		/* true = CBR, false = VBR */
++	unsigned int	qp_i, qp_p;	/* fixed / seed QP for I and P frames */
++	unsigned int	qp_min, qp_max;	/* rate-control QP bounds */
++	unsigned int	profile_idc;	/* H264 profile_idc (66/77/100) */
++	unsigned int	constraints;	/* SPS constraint_set flags byte */
++	unsigned int	level_idc;	/* H264 level_idc */
++	bool		cabac;		/* entropy: true = CABAC, false = CAVLC */
++};
++
++struct sunxi_venc_ctx {
++	struct v4l2_fh			fh;
++	struct sunxi_venc_dev		*dev;
++
++	struct v4l2_pix_format		src_fmt;	/* raw NV12  (OUTPUT)  */
++	struct v4l2_pix_format		dst_fmt;	/* coded H264 (CAPTURE) */
++
++	struct v4l2_ctrl_handler	hdl;
++	struct sunxi_venc_params	params;
++	bool				force_keyframe;	/* set by FORCE_KEY_FRAME ctrl */
++
++	/* running frame counter — drives IDR/P selection. */
++	unsigned int			frame_num;
++
++	/* Driver-side rate-control state. */
++	unsigned int			rc_qp;	/* current QP picked per frame */
++	int				rc_buf;	/* leaky-bucket bit accumulator */
++
++	/* Geometry, derived from src_fmt at start_streaming. */
++	unsigned int			mb_width, mb_height, mb_stride;
++	unsigned int			crop_right, crop_bottom;
++
++	/* Visible rectangle inside the 16-aligned coded frame; defaults to the
++	 * full coded frame, narrowed by VIDIOC_S_SELECTION (V4L2_SEL_TGT_CROP).
++	 * Drives the SPS frame_cropping syntax. */
++	struct v4l2_rect		crop;
++
++	/* SPS/PPS emitted once at the head of the coded stream. */
++	bool				write_headers;
++
++	/* Reconstruction / reference picture buffers (ping-pong, M2 uses [1]). */
++	struct sunxi_venc_buf		rec_luma[2];	/* luma + chroma packed */
++	struct sunxi_venc_buf		rec_sluma[2];	/* sub-sampled luma scratch */
++	struct sunxi_venc_buf		mb_info;	/* per-MB info scratch */
++	struct sunxi_venc_buf		enc_extra;	/* frame-level scratch */
++	struct sunxi_venc_buf		enc_scratch;	/* VE_AVC_SCRATCH_BUF (0xb9c) */
++	struct sunxi_venc_buf		line_buf;	/* VE wide-frame line buffer (0xbc4) */
++	unsigned int			rec_chroma_off;	/* chroma offset in rec_luma */
++	bool				buffers_ready;
++};
++
++static inline void venc_write(struct sunxi_venc_dev *dev, u32 reg, u32 val)
++{
++	writel(val, dev->base + reg);
++}
++
++static inline u32 venc_read(struct sunxi_venc_dev *dev, u32 reg)
++{
++	return readl(dev->base + reg);
++}
++
++/* sunxi_venc_video.c */
++extern const struct v4l2_ioctl_ops sunxi_venc_ioctl_ops;
++int sunxi_venc_queue_init(void *priv, struct vb2_queue *src_vq,
++			  struct vb2_queue *dst_vq);
++void sunxi_venc_prepare_format(struct v4l2_pix_format *pix_fmt);
++
++/* sunxi_venc.c — hardware bring-up */
++int sunxi_venc_hw_probe(struct sunxi_venc_dev *dev);
++void sunxi_venc_hw_remove(struct sunxi_venc_dev *dev);
++int sunxi_venc_hw_suspend(struct device *device);
++int sunxi_venc_hw_resume(struct device *device);
++
++/* sunxi_venc_h264.c — encoder core */
++int sunxi_venc_h264_start(struct sunxi_venc_ctx *ctx);
++void sunxi_venc_h264_stop(struct sunxi_venc_ctx *ctx);
++int sunxi_venc_h264_encode(struct sunxi_venc_ctx *ctx,
++			   struct vb2_buffer *src, struct vb2_buffer *dst);
++bool sunxi_venc_h264_frame_is_idr(struct sunxi_venc_ctx *ctx);
++
++/* sunxi_venc_ctrls.c — V4L2 control handler */
++int sunxi_venc_ctrls_setup(struct sunxi_venc_ctx *ctx);
++
++#endif /* _SUNXI_VENC_H_ */
+--- /dev/null
++++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_ctrls.c
+@@ -0,0 +1,181 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Allwinner sunxi H264 hardware encoder driver — V4L2 control handler.
++ *
++ * Exposes the standard V4L2 H264 encoder controls (bitrate, GOP, QP,
++ * profile/level, entropy, force-keyframe). Values land in ctx->params and
++ * are consumed per frame by the encoder core (sunxi_venc_h264.c).
++ */
++
++#include <media/v4l2-ctrls.h>
++
++#include "sunxi_venc.h"
++
++/* Map the V4L2 H264 level menu index to the bitstream level_idc value. */
++static unsigned int sunxi_venc_level_idc(s32 menu)
++{
++	switch (menu) {
++	case V4L2_MPEG_VIDEO_H264_LEVEL_1_0:	return 10;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_1B:	return 11;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_1_1:	return 11;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_1_2:	return 12;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_1_3:	return 13;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_2_0:	return 20;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_2_1:	return 21;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_2_2:	return 22;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_3_0:	return 30;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_3_1:	return 31;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_3_2:	return 32;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_4_0:	return 40;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_4_1:	return 41;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_4_2:	return 42;
++	default:				return 30;
++	}
++}
++
++static int sunxi_venc_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct sunxi_venc_ctx *ctx =
++		container_of(ctrl->handler, struct sunxi_venc_ctx, hdl);
++	struct sunxi_venc_params *p = &ctx->params;
++
++	switch (ctrl->id) {
++	case V4L2_CID_MPEG_VIDEO_BITRATE:
++		p->bitrate = ctrl->val;
++		break;
++	case V4L2_CID_MPEG_VIDEO_BITRATE_MODE:
++		p->cbr = ctrl->val == V4L2_MPEG_VIDEO_BITRATE_MODE_CBR;
++		break;
++	case V4L2_CID_MPEG_VIDEO_GOP_SIZE:
++		p->gop_size = ctrl->val ? ctrl->val : 1;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP:
++		p->qp_i = ctrl->val;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP:
++		p->qp_p = ctrl->val;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_MIN_QP:
++		p->qp_min = ctrl->val;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_MAX_QP:
++		p->qp_max = ctrl->val;
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_PROFILE:
++		switch (ctrl->val) {
++		case V4L2_MPEG_VIDEO_H264_PROFILE_MAIN:
++			p->profile_idc = 77;
++			p->constraints = 0x00;
++			break;
++		case V4L2_MPEG_VIDEO_H264_PROFILE_HIGH:
++			p->profile_idc = 100;
++			p->constraints = 0x00;
++			break;
++		case V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE:
++			p->profile_idc = 66;
++			p->constraints = 0x40;	/* constraint_set1_flag */
++			break;
++		default:
++			p->profile_idc = 66;
++			p->constraints = 0x00;
++			break;
++		}
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_LEVEL:
++		p->level_idc = sunxi_venc_level_idc(ctrl->val);
++		break;
++	case V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE:
++		p->cabac = ctrl->val == V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC;
++		break;
++	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
++		ctx->force_keyframe = true;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static const struct v4l2_ctrl_ops sunxi_venc_ctrl_ops = {
++	.s_ctrl = sunxi_venc_s_ctrl,
++};
++
++int sunxi_venc_ctrls_setup(struct sunxi_venc_ctx *ctx)
++{
++	struct v4l2_ctrl_handler *hdl = &ctx->hdl;
++	struct v4l2_ctrl *ctrl;
++	int ret;
++
++	/* Parameter defaults — must match the control defaults registered below. */
++	ctx->params = (struct sunxi_venc_params){
++		.gop_size	= 30,
++		.bitrate	= 2000000,
++		.framerate	= 30,
++		.cbr		= false,
++		.qp_i		= 26,
++		.qp_p		= 28,
++		.qp_min		= 10,
++		.qp_max		= 48,
++		.profile_idc	= 66,
++		.constraints	= 0x40,
++		.level_idc	= 30,
++		.cabac		= false,
++	};
++
++	v4l2_ctrl_handler_init(hdl, 12);
++
++	v4l2_ctrl_new_std(hdl, &sunxi_venc_ctrl_ops,
++			  V4L2_CID_MPEG_VIDEO_BITRATE,
++			  16000, 60000000, 1000, 2000000);
++	v4l2_ctrl_new_std_menu(hdl, &sunxi_venc_ctrl_ops,
++			       V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
++			       V4L2_MPEG_VIDEO_BITRATE_MODE_VBR, 0,
++			       V4L2_MPEG_VIDEO_BITRATE_MODE_VBR);
++	v4l2_ctrl_new_std(hdl, &sunxi_venc_ctrl_ops,
++			  V4L2_CID_MPEG_VIDEO_GOP_SIZE, 1, 300, 1, 30);
++
++	v4l2_ctrl_new_std(hdl, &sunxi_venc_ctrl_ops,
++			  V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP, 1, 51, 1, 26);
++	v4l2_ctrl_new_std(hdl, &sunxi_venc_ctrl_ops,
++			  V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP, 1, 51, 1, 28);
++	v4l2_ctrl_new_std(hdl, &sunxi_venc_ctrl_ops,
++			  V4L2_CID_MPEG_VIDEO_H264_MIN_QP, 1, 51, 1, 10);
++	v4l2_ctrl_new_std(hdl, &sunxi_venc_ctrl_ops,
++			  V4L2_CID_MPEG_VIDEO_H264_MAX_QP, 1, 51, 1, 48);
++
++	/* Profile menu: baseline / constrained-baseline / main / high
++	 * (skip EXTENDED — bit 3 — which the VE does not implement). */
++	v4l2_ctrl_new_std_menu(hdl, &sunxi_venc_ctrl_ops,
++			       V4L2_CID_MPEG_VIDEO_H264_PROFILE,
++			       V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
++			       BIT(V4L2_MPEG_VIDEO_H264_PROFILE_EXTENDED),
++			       V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE);
++	v4l2_ctrl_new_std_menu(hdl, &sunxi_venc_ctrl_ops,
++			       V4L2_CID_MPEG_VIDEO_H264_LEVEL,
++			       V4L2_MPEG_VIDEO_H264_LEVEL_4_2, 0,
++			       V4L2_MPEG_VIDEO_H264_LEVEL_3_0);
++	v4l2_ctrl_new_std_menu(hdl, &sunxi_venc_ctrl_ops,
++			       V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE,
++			       V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC, 0,
++			       V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC);
++
++	v4l2_ctrl_new_std(hdl, &sunxi_venc_ctrl_ops,
++			  V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0, 0, 0, 0);
++
++	/* Stateful-encoder requirement: report the minimum number of
++	 * OUTPUT buffers. The encoder has no frame delay, so one is enough. */
++	ctrl = v4l2_ctrl_new_std(hdl, &sunxi_venc_ctrl_ops,
++				 V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 1, 1, 1, 1);
++	if (ctrl)
++		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	if (hdl->error) {
++		ret = hdl->error;
++		v4l2_ctrl_handler_free(hdl);
++		return ret;
++	}
++
++	ctx->fh.ctrl_handler = hdl;
++	return 0;
++}
+--- /dev/null
++++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_h264.c
+@@ -0,0 +1,593 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Allwinner sunxi H264 hardware encoder — encoder core.
++ *
++ * M1: single-IDR encode. Programs the T527 VE AVC encode engine for one
++ * I-frame — scratch-buffer allocation, HW bit-writer SPS/PPS/IDR-slice
++ * headers, register setup from the vendor trace, trigger and poll-mode
++ * completion.
++ *
++ * The register image replicates path-a-cedar-bsp-enc/VE_REG_TRACE.md snap 3
++ * (the working vendor libvenc_h264.so capture). The HW bit-writer logic is
++ * ported from the GPLv2 H3 reference encoder (Jens Kuske, h264enc.c).
++ *
++ * P-frames, rate control and userspace controls land in M2/M3.
++ */
++
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/sizes.h>
++#include <linux/completion.h>
++#include <linux/atomic.h>
++#include <linux/jiffies.h>
++
++#include <media/videobuf2-dma-contig.h>
++
++#include "sunxi_venc.h"
++#include "sunxi_venc_regs.h"
++
++/* M1: shared encode completion path — cedrus_irq signals us via these. */
++extern atomic_t cedrus_enc_inflight;
++extern struct completion sunxi_venc_done;
++extern u32 sunxi_venc_last_status;
++
++#define SUNXI_VENC_WAIT_TIMEOUT_MS	300
++
++/*
++ * The slice header carries the absolute QP as pic_init_qp + slice_qp_delta.
++ * PPS pic_init_qp is fixed at 26 (pic_init_qp_minus26 = 0); each frame's QP
++ * is then expressed purely as slice_qp_delta, so per-frame rate control needs
++ * no PPS rewrite.
++ */
++#define SUNXI_VENC_PIC_INIT_QP		26
++
++/*
++ * VE_AVC_QP register: low byte = luma QP, upper bits constant. The upper
++ * field is 0x08000900 (multi-frame 1280x720 vendor trace, IDR and P);
++ * an earlier 320x240 fixed-QP trace mis-read it as 0x08000500.
++ */
++#define SUNXI_VENC_QP_REG(qp)		(0x08000900 | ((qp) & 0xff))
++
++/* H264 valid QP range. */
++#define SUNXI_VENC_QP_LO		1
++#define SUNXI_VENC_QP_HI		51
++
++/*
++ * Encode completion: (M1) wait_for_completion_timeout on sunxi_venc_done.
++ * cedrus_irq signals from the shared VE IRQ line — see cedrus_hw.c. Bound
++ * SUNXI_VENC_WAIT_TIMEOUT_MS (300 ms) is wide margin over a 4K frame
++ * (~40 ms at 4K@25fps).
++ */
++
++#define VENC_ALIGN(x, a)	ALIGN((x), (a))
++
++/* ---- HW bit-writer (ported from H3 h264enc.c) ---------------------------- */
++
++static void venc_put_bits(struct sunxi_venc_dev *dev, u32 val, int num)
++{
++	venc_write(dev, VE_AVC_BASIC_BITS, val);
++	venc_write(dev, VE_AVC_TRIGGER, VE_AVC_TRIGGER_BITS(num));
++}
++
++static void venc_put_ue(struct sunxi_venc_dev *dev, u32 val)
++{
++	val++;
++	venc_put_bits(dev, val, (32 - __builtin_clz(val)) * 2 - 1);
++}
++
++static void venc_put_se(struct sunxi_venc_dev *dev, int val)
++{
++	u32 x = (u32)(2 * val - 1);
++
++	if ((s32)x < 0)
++		x = ~x;
++	venc_put_ue(dev, x);
++}
++
++static void venc_put_start_code(struct sunxi_venc_dev *dev, u32 nal_ref_idc,
++				u32 nal_unit_type)
++{
++	u32 param = venc_read(dev, VE_AVC_PARAM);
++
++	/* disable emulation_prevention_three_byte while emitting the prefix */
++	venc_write(dev, VE_AVC_PARAM, param | VE_AVC_PARAM_NO_EP);
++
++	venc_put_bits(dev, 0, 24);
++	venc_put_bits(dev, 0x100 | (nal_ref_idc << 5) | nal_unit_type, 16);
++
++	venc_write(dev, VE_AVC_PARAM, param);
++}
++
++static void venc_put_rbsp_trailing(struct sunxi_venc_dev *dev)
++{
++	u32 len = venc_read(dev, VE_AVC_VLE_LENGTH);
++	int zero_bits = 8 - ((len + 1) & 0x7);
++
++	venc_put_bits(dev, 1 << zero_bits, zero_bits + 1);
++}
++
++/* ---- H264 header bitstreams --------------------------------------------- */
++
++static void venc_write_sps(struct sunxi_venc_ctx *ctx)
++{
++	struct sunxi_venc_dev *dev = ctx->dev;
++	bool crop = ctx->crop_right || ctx->crop_bottom;
++
++	venc_put_start_code(dev, 3, 7);
++
++	venc_put_bits(dev, ctx->params.profile_idc, 8);
++	venc_put_bits(dev, ctx->params.constraints, 8);
++	venc_put_bits(dev, ctx->params.level_idc, 8);
++
++	venc_put_ue(dev, 0);		/* seq_parameter_set_id */
++	venc_put_ue(dev, 0);		/* log2_max_frame_num_minus4 */
++	venc_put_ue(dev, 2);		/* pic_order_cnt_type */
++	venc_put_ue(dev, 1);		/* max_num_ref_frames */
++	venc_put_bits(dev, 0, 1);	/* gaps_in_frame_num_value_allowed_flag */
++
++	venc_put_ue(dev, ctx->mb_width - 1);
++	venc_put_ue(dev, ctx->mb_height - 1);
++
++	venc_put_bits(dev, 1, 1);	/* frame_mbs_only_flag */
++	venc_put_bits(dev, 0, 1);	/* direct_8x8_inference_flag */
++
++	venc_put_bits(dev, crop, 1);	/* frame_cropping_flag */
++	if (crop) {
++		venc_put_ue(dev, 0);
++		venc_put_ue(dev, ctx->crop_right);
++		venc_put_ue(dev, 0);
++		venc_put_ue(dev, ctx->crop_bottom);
++	}
++
++	venc_put_bits(dev, 0, 1);	/* vui_parameters_present_flag */
++	venc_put_rbsp_trailing(dev);
++}
++
++static void venc_write_pps(struct sunxi_venc_ctx *ctx)
++{
++	struct sunxi_venc_dev *dev = ctx->dev;
++
++	venc_put_start_code(dev, 3, 8);
++
++	venc_put_ue(dev, 0);		/* pic_parameter_set_id */
++	venc_put_ue(dev, 0);		/* seq_parameter_set_id */
++
++	venc_put_bits(dev, ctx->params.cabac, 1);	/* entropy_coding_mode_flag */
++	venc_put_bits(dev, 0, 1);	/* bottom_field_pic_order_present_flag */
++	venc_put_ue(dev, 0);		/* num_slice_groups_minus1 */
++
++	venc_put_ue(dev, 0);		/* num_ref_idx_l0_default_active_minus1 */
++	venc_put_ue(dev, 0);		/* num_ref_idx_l1_default_active_minus1 */
++
++	venc_put_bits(dev, 0, 1);	/* weighted_pred_flag */
++	venc_put_bits(dev, 0, 2);	/* weighted_bipred_idc */
++
++	venc_put_se(dev, 0);		/* pic_init_qp_minus26 (QP base 26) */
++	venc_put_se(dev, 0);		/* pic_init_qs_minus26 */
++	venc_put_se(dev, 0);		/* chroma_qp_index_offset */
++
++	venc_put_bits(dev, 1, 1);	/* deblocking_filter_control_present_flag */
++	venc_put_bits(dev, 0, 1);	/* constrained_intra_pred_flag */
++	venc_put_bits(dev, 0, 1);	/* redundant_pic_cnt_present_flag */
++
++	venc_put_rbsp_trailing(dev);
++}
++
++/*
++ * Slice header. IDR slices use NAL type 5 / slice_type 2 (I); P slices use
++ * NAL type 1 / slice_type 0 (P). h264_frame_num resets to 0 at each IDR.
++ * The frame QP is carried as slice_qp_delta against PPS pic_init_qp (26).
++ */
++static void venc_write_slice_header(struct sunxi_venc_ctx *ctx, bool is_idr,
++				    unsigned int h264_frame_num, unsigned int qp)
++{
++	struct sunxi_venc_dev *dev = ctx->dev;
++
++	if (is_idr)
++		venc_put_start_code(dev, 3, 5);	/* IDR slice NAL */
++	else
++		venc_put_start_code(dev, 2, 1);	/* non-IDR slice NAL */
++
++	venc_put_ue(dev, 0);			/* first_mb_in_slice */
++	venc_put_ue(dev, is_idr ? 2 : 0);	/* slice_type: 2=I, 0=P */
++	venc_put_ue(dev, 0);			/* pic_parameter_set_id */
++
++	venc_put_bits(dev, h264_frame_num & 0xf, 4);	/* frame_num */
++
++	if (is_idr) {
++		venc_put_ue(dev, 0);		/* idr_pic_id */
++	} else {
++		venc_put_bits(dev, 0, 1);	/* num_ref_idx_active_override_flag */
++		venc_put_bits(dev, 0, 1);	/* ref_pic_list_modification_flag_l0 */
++	}
++
++	/* dec_ref_pic_marking */
++	if (is_idr) {
++		venc_put_bits(dev, 0, 1);	/* no_output_of_prior_pics_flag */
++		venc_put_bits(dev, 0, 1);	/* long_term_reference_flag */
++	} else {
++		venc_put_bits(dev, 0, 1);	/* adaptive_ref_pic_marking_mode_flag */
++	}
++
++	/* cabac_init_idc — P/B slices only, when entropy mode is CABAC */
++	if (ctx->params.cabac && !is_idr)
++		venc_put_ue(dev, 0);
++
++	venc_put_se(dev, (int)qp - SUNXI_VENC_PIC_INIT_QP);	/* slice_qp_delta */
++
++	venc_put_ue(dev, 0);			/* disable_deblocking_filter_idc */
++	venc_put_se(dev, 0);			/* slice_alpha_c0_offset_div2 */
++	venc_put_se(dev, 0);			/* slice_beta_offset_div2 */
++}
++
++/* ---- scratch buffers ----------------------------------------------------- */
++
++static int venc_buf_alloc(struct sunxi_venc_ctx *ctx, struct sunxi_venc_buf *b,
++			  size_t size)
++{
++	b->size = PAGE_ALIGN(size);
++	b->cpu = dma_alloc_coherent(ctx->dev->dev, b->size, &b->dma, GFP_KERNEL);
++	if (!b->cpu)
++		return -ENOMEM;
++
++	return 0;
++}
++
++static void venc_buf_free(struct sunxi_venc_ctx *ctx, struct sunxi_venc_buf *b)
++{
++	if (b->cpu)
++		dma_free_coherent(ctx->dev->dev, b->size, b->cpu, b->dma);
++	b->cpu = NULL;
++}
++
++void sunxi_venc_h264_stop(struct sunxi_venc_ctx *ctx)
++{
++	unsigned int i;
++
++	for (i = 0; i < 2; i++) {
++		venc_buf_free(ctx, &ctx->rec_luma[i]);
++		venc_buf_free(ctx, &ctx->rec_sluma[i]);
++	}
++	venc_buf_free(ctx, &ctx->mb_info);
++	venc_buf_free(ctx, &ctx->enc_extra);
++	venc_buf_free(ctx, &ctx->enc_scratch);
++	venc_buf_free(ctx, &ctx->line_buf);
++	ctx->buffers_ready = false;
++}
++
++/*
++ * Derive geometry from the raw input format and allocate the reconstruction
++ * and per-MB scratch buffers the VE writes during an encode. Buffer-size
++ * formulas follow the H3 reference encoder.
++ */
++int sunxi_venc_h264_start(struct sunxi_venc_ctx *ctx)
++{
++	unsigned int luma_size, chroma_size;
++	unsigned int i;
++	int ret;
++
++	ctx->mb_width = DIV_ROUND_UP(ctx->src_fmt.width, 16);
++	ctx->mb_height = DIV_ROUND_UP(ctx->src_fmt.height, 16);
++	ctx->mb_stride = ctx->src_fmt.bytesperline / 16;
++
++	ctx->crop_right = (ctx->mb_width * 16 - ctx->crop.width) / 2;
++	ctx->crop_bottom = (ctx->mb_height * 16 - ctx->crop.height) / 2;
++
++	ctx->frame_num = 0;
++	ctx->write_headers = true;
++	ctx->force_keyframe = false;
++	ctx->rc_qp = ctx->params.qp_p;		/* rate-control seed */
++	ctx->rc_buf = 0;
++
++	/*
++	 * Vendor recon geometry (register trace): the recon plane heights
++	 * are 128-aligned -- luma = ALIGN(mb_h*16, 128), chroma =
++	 * ALIGN(mb_h*8, 128) (240->256, 720->768, 1088->1152). A shorter
++	 * plane lets the VE motion-comp border write overrun the next
++	 * plane and drifts the P-frame chain.
++	 */
++	luma_size = VENC_ALIGN(ctx->mb_width * 16, 32) *
++		    VENC_ALIGN(ctx->mb_height * 16, 128);
++	chroma_size = VENC_ALIGN(ctx->mb_width * 16, 32) *
++		      VENC_ALIGN(ctx->mb_height * 8, 128);
++	ctx->rec_chroma_off = luma_size;
++
++	for (i = 0; i < 2; i++) {
++		ret = venc_buf_alloc(ctx, &ctx->rec_luma[i],
++				     luma_size + chroma_size);
++		if (ret)
++			goto err;
++
++		ret = venc_buf_alloc(ctx, &ctx->rec_sluma[i], luma_size / 4);
++		if (ret)
++			goto err;
++	}
++
++	ret = venc_buf_alloc(ctx, &ctx->mb_info, luma_size + chroma_size);
++	if (ret)
++		goto err;
++
++	/*
++	 * VE scratch-class buffers each get a full frame buffer. The vendor
++	 * register trace shows SCRATCH_BUF (0xb9c), UNK_BUF (0xb60) and
++	 * MB_INFO (0xbc0) as three distinct buffers; the exact VE size
++	 * requirement is unknown and an undersized buffer is a DMA overrun
++	 * (corrupt wide P-frames, or a kernel panic) — frame-sized is safe.
++	 */
++	ret = venc_buf_alloc(ctx, &ctx->enc_extra, luma_size + chroma_size);
++	if (ret)
++		goto err;
++
++	ret = venc_buf_alloc(ctx, &ctx->enc_scratch, luma_size + chroma_size);
++	if (ret)
++		goto err;
++
++	/*
++	 * Wide-frame line buffer (VE reg 0xbc4). For width > 2048 the VE AVC
++	 * engine cannot hold the per-row neighbour context in internal SRAM
++	 * and uses this external buffer instead; without it a wide encode
++	 * hangs (AVC_STATUS=0x80001660). Vendor libvenc_h264.so sizes it at
++	 * 8 bytes per luma column (disasm h264InitMemory, width >2047 path).
++	 */
++	ret = venc_buf_alloc(ctx, &ctx->line_buf, 8 * ctx->mb_width * 16);
++	if (ret)
++		goto err;
++
++	ctx->buffers_ready = true;
++	return 0;
++
++err:
++	sunxi_venc_h264_stop(ctx);
++	return ret;
++}
++
++/* ---- encode -------------------------------------------------------------- */
++
++/* Global VE setup the vendor encoder performs before an AVC encode. */
++static void venc_engine_setup(struct sunxi_venc_dev *dev)
++{
++	venc_write(dev, VE_CTRL, VE_CTRL_AVC_ENCODE);
++	venc_write(dev, VE_MODE, VE_MODE_AVC_ENCODE);
++
++	venc_write(dev, VE_ENC_INIT_01C, 0x00010000);
++	venc_write(dev, VE_ENC_INIT_030, 0x00000200);
++	venc_write(dev, VE_ENC_INIT_040, 0x0000000f);
++	venc_write(dev, VE_ENC_INIT_080, 0x00001c55);
++	venc_write(dev, VE_ENC_INIT_084, 0x000fffff);
++	venc_write(dev, VE_ENC_INIT_088, 0x00008000);
++}
++
++/*
++ * An IDR is emitted at every GOP boundary and whenever a keyframe was forced
++ * via V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME.
++ */
++bool sunxi_venc_h264_frame_is_idr(struct sunxi_venc_ctx *ctx)
++{
++	return ctx->force_keyframe ||
++	       (ctx->frame_num % ctx->params.gop_size) == 0;
++}
++
++/*
++ * Driver-side rate control. Pick the QP for the next frame: in fixed-QP mode
++ * (bitrate 0) use the configured I/P QP; otherwise use the feedback QP, with
++ * I frames biased lower for a cleaner GOP anchor.
++ */
++static unsigned int venc_rc_pick_qp(struct sunxi_venc_ctx *ctx, bool is_idr)
++{
++	struct sunxi_venc_params *p = &ctx->params;
++	unsigned int qp;
++
++	if (p->bitrate == 0)
++		qp = is_idr ? p->qp_i : p->qp_p;
++	else if (is_idr)
++		qp = ctx->rc_qp > 6 ? ctx->rc_qp - 6 : SUNXI_VENC_QP_LO;
++	else
++		qp = ctx->rc_qp;
++
++	return clamp(qp, p->qp_min, p->qp_max);
++}
++
++/*
++ * Feedback step: leaky-bucket rate control. rc_buf accumulates the signed bit
++ * error (coded - target) over every frame, IDR included; whenever it drifts a
++ * whole frame budget away, rc_qp moves one step and a budget is drained. This
++ * makes the loop pay back IDR overshoot over the following P-frames instead of
++ * ignoring it.
++ */
++static void venc_rc_update(struct sunxi_venc_ctx *ctx, bool is_idr,
++			   unsigned int coded_bytes)
++{
++	struct sunxi_venc_params *p = &ctx->params;
++	int target;
++
++	if (p->bitrate == 0)
++		return;
++
++	target = p->bitrate / max(p->framerate, 1u);	/* bits per frame */
++	if (target < 1)
++		target = 1;
++
++	ctx->rc_buf += (int)(coded_bytes * 8) - target;
++
++	while (ctx->rc_buf > target && ctx->rc_qp < p->qp_max) {
++		ctx->rc_qp++;
++		ctx->rc_buf -= target;
++	}
++	while (ctx->rc_buf < -target && ctx->rc_qp > p->qp_min) {
++		ctx->rc_qp--;
++		ctx->rc_buf += target;
++	}
++
++	/* Clamp the accumulator so a saturated QP cannot let it run away. */
++	ctx->rc_buf = clamp(ctx->rc_buf, -4 * target, 4 * target);
++}
++
++/*
++ * Encode one frame: src holds the raw NV12 input, dst receives the coded
++ * Annex-B bitstream. Frame type follows the GOP pattern. Returns the coded
++ * byte count, or a negative errno.
++ */
++int sunxi_venc_h264_encode(struct sunxi_venc_ctx *ctx,
++			   struct vb2_buffer *src, struct vb2_buffer *dst)
++{
++	struct sunxi_venc_dev *dev = ctx->dev;
++	bool is_idr = sunxi_venc_h264_frame_is_idr(ctx);
++	unsigned int cur, ref, h264_frame_num, qp;
++	struct sunxi_venc_buf *rec, *rec_s, *ref_pic, *ref_s;
++	dma_addr_t in_luma, in_chroma, out;
++	unsigned int luma_bytes, out_size, coded;
++	u32 mb_w = ctx->mb_width, mb_h = ctx->mb_height;
++	u32 status, len_bits;
++
++	if (!ctx->buffers_ready)
++		return -EINVAL;
++
++	/* Realign the GOP at every IDR (forced or periodic). */
++	if (is_idr) {
++		ctx->frame_num = 0;
++		ctx->force_keyframe = false;
++	}
++	cur = ctx->frame_num & 1;
++	ref = (ctx->frame_num + 1) & 1;		/* previous frame */
++	h264_frame_num = ctx->frame_num;
++	qp = venc_rc_pick_qp(ctx, is_idr);
++
++	rec = &ctx->rec_luma[cur];
++	rec_s = &ctx->rec_sluma[cur];
++	ref_pic = &ctx->rec_luma[ref];
++	ref_s = &ctx->rec_sluma[ref];
++
++	in_luma = vb2_dma_contig_plane_dma_addr(src, 0);
++	luma_bytes = ctx->src_fmt.bytesperline * ctx->src_fmt.height;
++	in_chroma = in_luma + luma_bytes;
++
++	out = vb2_dma_contig_plane_dma_addr(dst, 0);
++	out_size = ctx->dst_fmt.sizeimage;
++
++	venc_engine_setup(dev);
++
++	/* coded-bitstream output window (AVC block: iova >> 8) */
++	venc_write(dev, VE_AVC_VLE_OFFSET, 0);
++	venc_write(dev, VE_AVC_VLE_ADDR, out >> 8);
++	venc_write(dev, VE_AVC_VLE_END, (out + out_size - 1) >> 8);
++	venc_write(dev, VE_AVC_VLE_MAX, out_size * 8);
++
++	/* enable the HW bit-writer, clear stale status (w1c) */
++	venc_write(dev, VE_AVC_CTRL, VE_AVC_CTRL_BITWRITER_EN);
++	venc_write(dev, VE_AVC_STATUS, venc_read(dev, VE_AVC_STATUS));
++
++	/* SPS + PPS once per stream, then the per-frame slice header */
++	if (ctx->write_headers) {
++		venc_write_sps(ctx);
++		venc_write_pps(ctx);
++		ctx->write_headers = false;
++	}
++	venc_write_slice_header(ctx, is_idr, h264_frame_num, qp);
++
++	/* ISP input descriptor (ISP block: full iova) */
++	venc_write(dev, VE_ISP_INPUT_STRIDE, ctx->mb_stride << 16);
++	venc_write(dev, VE_ISP_INPUT_SIZE, (mb_w * 2 << 16) | (mb_h * 2));
++	venc_write(dev, VE_ISP_CTRL, 0);			/* NV12 */
++	venc_write(dev, VE_ISP_MB_WIDTH, mb_w);
++	venc_write(dev, VE_ISP_INPUT_SIZE2, (mb_h * 2 << 16) | (mb_w * 2));
++	venc_write(dev, VE_ISP_INPUT_LUMA, in_luma);
++	venc_write(dev, VE_ISP_INPUT_CHROMA, in_chroma);
++	venc_write(dev, VE_ISP_INPUT_CHROMA2, in_chroma + luma_bytes / 4);
++
++	/* reconstruction + scratch buffers (AVC block: iova >> 8) */
++	/*
++	 * VE_AVC_PIC_SIZE = real picture size in 8-px units (vendor trace:
++	 * 1920x1080 -> 0x00f00087, H = 1080/8 = 135), not the 16-aligned MB
++	 * grid. mb_h*2 over-states a non-MB-aligned height by one 8-px row
++	 * and drifts the recon across the P-frame chain.
++	 */
++	venc_write(dev, VE_AVC_PIC_SIZE,
++		   (VENC_ALIGN(ctx->crop.width, 8) / 8 << 16) |
++		   (VENC_ALIGN(ctx->crop.height, 8) / 8));
++	venc_write(dev, VE_AVC_REC_LUMA, rec->dma >> 8);
++	venc_write(dev, VE_AVC_REC_CHROMA, (rec->dma + ctx->rec_chroma_off) >> 8);
++	venc_write(dev, VE_AVC_REC_SLUMA, rec_s->dma >> 8);
++	venc_write(dev, VE_AVC_MB_INFO, ctx->mb_info.dma >> 8);
++	venc_write(dev, VE_AVC_LINE_BUF, ctx->line_buf.dma >> 8);
++	venc_write(dev, VE_AVC_UNK_BUF, ctx->enc_extra.dma >> 8);
++	venc_write(dev, VE_AVC_SCRATCH_BUF, ctx->enc_scratch.dma >> 8);
++
++	/* reference picture (previous frame's reconstruction) — P-frames only */
++	if (!is_idr) {
++		venc_write(dev, VE_AVC_REF_LUMA, ref_pic->dma >> 8);
++		venc_write(dev, VE_AVC_REF_CHROMA,
++			   (ref_pic->dma + ctx->rec_chroma_off) >> 8);
++		venc_write(dev, VE_AVC_REF_SLUMA, ref_s->dma >> 8);
++	}
++
++	/* QP / rate-control table image (VE_REG_TRACE.md snap 3/6) */
++	venc_write(dev, VE_AVC_RC_SETUP,
++		   is_idr ? VE_AVC_RC_SETUP_I : VE_AVC_RC_SETUP_P);
++	venc_write(dev, VE_AVC_QP_TBL0, 0x120f0c09);
++	venc_write(dev, VE_AVC_QP_TBL1, 0x261e1814);
++	venc_write(dev, VE_AVC_QP_TBL2, 0xffff3630);
++	venc_write(dev, VE_AVC_QP_TBL3, 0x00000228);
++	venc_write(dev, VE_AVC_RC_TBL0, 0x000c0002);
++	venc_write(dev, VE_AVC_RC_TBL1, 0x00400034);
++	venc_write(dev, VE_AVC_UNK_BE4, 0x2a104599);
++
++	/* encode parameters */
++	venc_write(dev, VE_AVC_PARAM,
++		   (is_idr ? VE_AVC_PARAM_ENCODE_I : VE_AVC_PARAM_ENCODE_P) |
++		   (ctx->params.cabac ? VE_AVC_PARAM_CABAC : 0));
++	venc_write(dev, VE_AVC_QP, SUNXI_VENC_QP_REG(qp));
++	venc_write(dev, VE_AVC_MOTION_EST, 0x00001200);
++
++	/*
++	 * (M1) IRQ-based completion replaces the 300 ms udelay poll. Arm the
++	 * completion + inflight flag BEFORE trigger so cedrus_irq cannot race
++	 * us and miss the signal.
++	 */
++	reinit_completion(&sunxi_venc_done);
++	atomic_set(&cedrus_enc_inflight, 1);
++
++	/* AVC_CTRL final value, then clear status and trigger the frame */
++	venc_write(dev, VE_AVC_CTRL,
++		   is_idr ? VE_AVC_CTRL_ENCODE_IDR : VE_AVC_CTRL_ENCODE_P);
++	venc_write(dev, VE_AVC_STATUS, venc_read(dev, VE_AVC_STATUS));
++	venc_write(dev, VE_AVC_TRIGGER, VE_AVC_TRIGGER_ENCODE);
++
++	if (!wait_for_completion_timeout(&sunxi_venc_done,
++					 msecs_to_jiffies(SUNXI_VENC_WAIT_TIMEOUT_MS))) {
++		/*
++		 * IRQ never fired. Clear the inflight flag we set so a delayed
++		 * IRQ doesn't dispatch back to a dead waiter, then force-ack
++		 * AVC_STATUS so the shared line drops if the engine eventually
++		 * does set the done bit.
++		 */
++		atomic_set(&cedrus_enc_inflight, 0);
++		venc_write(dev, VE_AVC_STATUS, ~0u);
++		dev_err(dev->dev, "encode timeout, AVC_STATUS=0x%08x\n",
++			venc_read(dev, VE_AVC_STATUS));
++		return -ETIMEDOUT;
++	}
++
++	/*
++	 * cedrus_irq captured the AVC status word for us (the kernel w1c-cleared
++	 * the live register before returning, so reading it again would yield 0).
++	 */
++	status = sunxi_venc_last_status;
++
++	if (!(status & VE_AVC_STATUS_DONE)) {
++		dev_err(dev->dev,
++			"encode spurious wake, AVC_STATUS=0x%08x\n", status);
++		return -EIO;
++	}
++
++	len_bits = venc_read(dev, VE_AVC_VLE_LENGTH);
++
++	if (!(status & VE_AVC_STATUS_SUCCESS)) {
++		dev_err(dev->dev, "encode error, AVC_STATUS=0x%08x\n", status);
++		return -EIO;
++	}
++
++	coded = DIV_ROUND_UP(len_bits, 8);
++	venc_rc_update(ctx, is_idr, coded);
++
++	return coded;
++}
+--- /dev/null
++++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_regs.h
+@@ -0,0 +1,103 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Allwinner sunxi H264 hardware encoder driver — VE register definitions.
++ *
++ * Register values verified against the vendor libvenc_h264.so on the
++ * Allwinner T527 (see path-a-cedar-bsp-enc/VE_REG_TRACE.md).
++ */
++
++#ifndef _SUNXI_VENC_REGS_H_
++#define _SUNXI_VENC_REGS_H_
++
++/* ---- Top-level VE registers ---- */
++#define VE_CTRL				0x000
++#define VE_MODE				0x004	/* vendor trace: 0x100 during AVC encode */
++#define VE_VERSION			0x0f0
++
++/*
++ * VE_CTRL value the vendor encoder uses during AVC encode on the T527:
++ * engine field 0x7, +0xc0 new-mode enable, +0xc0000000 HW top bits.
++ * Without the 0xc0 bits, the AVC trigger (0x8) is silently ignored.
++ */
++#define VE_CTRL_AVC_ENCODE		0xc01300c7
++#define VE_MODE_AVC_ENCODE		0x00000100
++
++/*
++ * Global setup registers the vendor encoder programs before an AVC encode
++ * (VE_REG_TRACE.md snap 3). Purpose undocumented; replicated verbatim.
++ */
++#define VE_ENC_INIT_01C			0x01c
++#define VE_ENC_INIT_030			0x030
++#define VE_ENC_INIT_040			0x040
++#define VE_ENC_INIT_080			0x080
++#define VE_ENC_INIT_084			0x084
++#define VE_ENC_INIT_088			0x088
++
++/* ---- ISP (input pre-processor) block — address regs take the FULL addr ---- */
++#define VE_ISP_INPUT_SIZE		0xa00	/* (mb_w*2)<<16 | (mb_h*2) */
++#define VE_ISP_INPUT_STRIDE		0xa04
++#define VE_ISP_CTRL			0xa08
++#define VE_ISP_MB_WIDTH			0xa14
++#define VE_ISP_INPUT_SIZE2		0xa2c	/* (mb_h*2)<<16 | (mb_w*2) */
++#define VE_ISP_INPUT_LUMA		0xa78
++#define VE_ISP_INPUT_CHROMA		0xa7c
++#define VE_ISP_INPUT_CHROMA2		0xa80
++
++/* ---- AVC encoder block — address regs take (addr >> 8) ---- */
++#define VE_AVC_PIC_SIZE			0xb00	/* (mb_w*2)<<16 | (mb_h*2) */
++#define VE_AVC_PARAM			0xb04	/* 0 = I-frame, 0x410 = P-frame */
++#define VE_AVC_QP			0xb08
++#define VE_AVC_MOTION_EST		0xb10
++#define VE_AVC_CTRL			0xb14
++#define VE_AVC_TRIGGER			0xb18	/* write 0x8 = encode frame */
++#define VE_AVC_STATUS			0xb1c
++#define VE_AVC_BASIC_BITS		0xb20	/* HW bit-writer input */
++#define VE_AVC_RC_SETUP			0xb2c	/* rate-control setup (IDR: 0x80001900) */
++#define VE_AVC_QP_TBL0			0xb30
++#define VE_AVC_QP_TBL1			0xb34
++#define VE_AVC_QP_TBL2			0xb38
++#define VE_AVC_QP_TBL3			0xb3c
++#define VE_AVC_RC_TBL0			0xb48
++#define VE_AVC_RC_TBL1			0xb4c
++#define VE_AVC_UNK_BUF			0xb60	/* >>8 */
++#define VE_AVC_VLE_ADDR			0xb80	/* >>8 */
++#define VE_AVC_VLE_END			0xb84	/* >>8 */
++#define VE_AVC_VLE_OFFSET		0xb88
++#define VE_AVC_VLE_MAX			0xb8c	/* bits */
++#define VE_AVC_VLE_LENGTH		0xb90	/* bits written (read-only) */
++#define VE_AVC_SCRATCH_BUF		0xb9c	/* >>8 */
++#define VE_AVC_REF_LUMA			0xba0	/* >>8 */
++#define VE_AVC_REF_CHROMA		0xba4	/* >>8 */
++#define VE_AVC_REC_LUMA			0xbb0	/* >>8 */
++#define VE_AVC_REC_CHROMA		0xbb4	/* >>8 */
++#define VE_AVC_REF_SLUMA		0xbb8	/* >>8 */
++#define VE_AVC_REC_SLUMA		0xbbc	/* >>8 */
++#define VE_AVC_MB_INFO			0xbc0	/* >>8 */
++#define VE_AVC_LINE_BUF			0xbc4	/* >>8 — wide-frame line buffer (width >2048) */
++#define VE_AVC_UNK_BE4			0xbe4
++
++/* VE_AVC_PARAM bits */
++#define VE_AVC_PARAM_NO_EP		(0x1u << 31)	/* disable emulation prevention */
++#define VE_AVC_PARAM_CABAC		0x100
++/* VE_AVC_PARAM frame-type image (VE_REG_TRACE.md: I snap 3, P snap 6). */
++#define VE_AVC_PARAM_ENCODE_I		0x000
++#define VE_AVC_PARAM_ENCODE_P		0x410
++
++/* VE_AVC_CTRL */
++#define VE_AVC_CTRL_BITWRITER_EN	0xf		/* enable HW bit-writer */
++#define VE_AVC_CTRL_ENCODE_IDR		0x13050007	/* AVC_CTRL just before IDR trigger */
++#define VE_AVC_CTRL_ENCODE_P		0x12040007	/* AVC_CTRL just before P trigger */
++
++/* VE_AVC_RC_SETUP (0xb2c) frame-type image. */
++#define VE_AVC_RC_SETUP_I		0x80001900
++#define VE_AVC_RC_SETUP_P		0xc000c852
++
++/* AVC_TRIGGER commands */
++#define VE_AVC_TRIGGER_ENCODE		0x8
++#define VE_AVC_TRIGGER_BITS(n)		(0x1 | (((n) & 0x1f) << 8))
++
++/* AVC_STATUS: encode-done indication (engine 0x7 path), w1c */
++#define VE_AVC_STATUS_DONE		0x3
++#define VE_AVC_STATUS_SUCCESS		0x1
++
++#endif /* _SUNXI_VENC_REGS_H_ */
+--- /dev/null
++++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_video.c
+@@ -0,0 +1,559 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Allwinner sunxi H264 hardware encoder driver — V4L2 video ops.
++ *
++ * Format negotiation and vb2 queue handling for the stateful M2M encoder.
++ */
++
++#include <linux/pm_runtime.h>
++
++#include <media/v4l2-device.h>
++#include <media/v4l2-event.h>
++#include <media/v4l2-ioctl.h>
++#include <media/v4l2-mem2mem.h>
++#include <media/videobuf2-dma-contig.h>
++
++#include "sunxi_venc.h"
++
++static const struct sunxi_venc_fmt sunxi_venc_formats[] = {
++	{
++		/* raw input */
++		.pixelformat	= V4L2_PIX_FMT_NV12,
++		.directions	= SUNXI_VENC_FMT_OUTPUT,
++	},
++	{
++		/* coded output */
++		.pixelformat	= V4L2_PIX_FMT_H264,
++		.directions	= SUNXI_VENC_FMT_CAPTURE,
++	},
++};
++
++#define SUNXI_VENC_FORMATS_COUNT	ARRAY_SIZE(sunxi_venc_formats)
++
++static inline struct sunxi_venc_ctx *sunxi_venc_file2ctx(struct file *file)
++{
++	return container_of(file->private_data, struct sunxi_venc_ctx, fh);
++}
++
++static const struct sunxi_venc_fmt *sunxi_venc_find_format(u32 pixelformat,
++							   u32 directions)
++{
++	unsigned int i;
++
++	for (i = 0; i < SUNXI_VENC_FORMATS_COUNT; i++) {
++		const struct sunxi_venc_fmt *fmt = &sunxi_venc_formats[i];
++
++		if ((fmt->directions & directions) &&
++		    fmt->pixelformat == pixelformat)
++			return fmt;
++	}
++
++	return NULL;
++}
++
++void sunxi_venc_prepare_format(struct v4l2_pix_format *pix_fmt)
++{
++	unsigned int width = pix_fmt->width;
++	unsigned int height = pix_fmt->height;
++	unsigned int sizeimage;
++	unsigned int bytesperline;
++
++	pix_fmt->field = V4L2_FIELD_NONE;
++
++	width = clamp(width, SUNXI_VENC_MIN_WIDTH, SUNXI_VENC_MAX_WIDTH);
++	height = clamp(height, SUNXI_VENC_MIN_HEIGHT, SUNXI_VENC_MAX_HEIGHT);
++
++	switch (pix_fmt->pixelformat) {
++	case V4L2_PIX_FMT_H264:
++		/* Coded output: no stride; size is a generous worst-case cap. */
++		bytesperline = 0;
++		sizeimage = max_t(u32, SZ_512K,
++				  ALIGN(width, 16) * ALIGN(height, 16) * 3 / 2);
++		break;
++
++	case V4L2_PIX_FMT_NV12:
++	default:
++		/* 16-aligned NV12 raw frame. */
++		bytesperline = ALIGN(width, 16);
++		height = ALIGN(height, 16);
++		sizeimage = bytesperline * height * 3 / 2;
++		break;
++	}
++
++	pix_fmt->width = width;
++	pix_fmt->height = height;
++	pix_fmt->bytesperline = bytesperline;
++	pix_fmt->sizeimage = sizeimage;
++}
++
++static int sunxi_venc_querycap(struct file *file, void *priv,
++			       struct v4l2_capability *cap)
++{
++	strscpy(cap->driver, SUNXI_VENC_NAME, sizeof(cap->driver));
++	strscpy(cap->card, SUNXI_VENC_NAME, sizeof(cap->card));
++	snprintf(cap->bus_info, sizeof(cap->bus_info),
++		 "platform:%s", SUNXI_VENC_NAME);
++
++	return 0;
++}
++
++static int sunxi_venc_enum_fmt(struct v4l2_fmtdesc *f, u32 direction)
++{
++	unsigned int i, index = 0;
++
++	for (i = 0; i < SUNXI_VENC_FORMATS_COUNT; i++) {
++		const struct sunxi_venc_fmt *fmt = &sunxi_venc_formats[i];
++
++		if (!(fmt->directions & direction))
++			continue;
++
++		if (index == f->index) {
++			f->pixelformat = fmt->pixelformat;
++			return 0;
++		}
++
++		index++;
++	}
++
++	return -EINVAL;
++}
++
++static int sunxi_venc_enum_fmt_vid_cap(struct file *file, void *priv,
++				       struct v4l2_fmtdesc *f)
++{
++	return sunxi_venc_enum_fmt(f, SUNXI_VENC_FMT_CAPTURE);
++}
++
++static int sunxi_venc_enum_fmt_vid_out(struct file *file, void *priv,
++				       struct v4l2_fmtdesc *f)
++{
++	return sunxi_venc_enum_fmt(f, SUNXI_VENC_FMT_OUTPUT);
++}
++
++static int sunxi_venc_g_fmt_vid_cap(struct file *file, void *priv,
++				    struct v4l2_format *f)
++{
++	f->fmt.pix = sunxi_venc_file2ctx(file)->dst_fmt;
++	return 0;
++}
++
++static int sunxi_venc_g_fmt_vid_out(struct file *file, void *priv,
++				    struct v4l2_format *f)
++{
++	f->fmt.pix = sunxi_venc_file2ctx(file)->src_fmt;
++	return 0;
++}
++
++static int sunxi_venc_try_fmt_vid_cap(struct file *file, void *priv,
++				      struct v4l2_format *f)
++{
++	struct sunxi_venc_ctx *ctx = sunxi_venc_file2ctx(file);
++	struct v4l2_pix_format *pix_fmt = &f->fmt.pix;
++
++	if (!sunxi_venc_find_format(pix_fmt->pixelformat, SUNXI_VENC_FMT_CAPTURE))
++		pix_fmt->pixelformat = V4L2_PIX_FMT_H264;
++
++	/* Coded resolution follows the raw input. */
++	pix_fmt->width = ctx->src_fmt.width;
++	pix_fmt->height = ctx->src_fmt.height;
++	sunxi_venc_prepare_format(pix_fmt);
++
++	return 0;
++}
++
++static int sunxi_venc_try_fmt_vid_out(struct file *file, void *priv,
++				      struct v4l2_format *f)
++{
++	struct v4l2_pix_format *pix_fmt = &f->fmt.pix;
++
++	if (!sunxi_venc_find_format(pix_fmt->pixelformat, SUNXI_VENC_FMT_OUTPUT))
++		pix_fmt->pixelformat = V4L2_PIX_FMT_NV12;
++
++	sunxi_venc_prepare_format(pix_fmt);
++
++	return 0;
++}
++
++static int sunxi_venc_s_fmt_vid_cap(struct file *file, void *priv,
++				    struct v4l2_format *f)
++{
++	struct sunxi_venc_ctx *ctx = sunxi_venc_file2ctx(file);
++	struct vb2_queue *vq;
++	int ret;
++
++	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
++	if (vb2_is_busy(vq))
++		return -EBUSY;
++
++	ret = sunxi_venc_try_fmt_vid_cap(file, priv, f);
++	if (ret)
++		return ret;
++
++	ctx->dst_fmt = f->fmt.pix;
++	return 0;
++}
++
++static int sunxi_venc_s_fmt_vid_out(struct file *file, void *priv,
++				    struct v4l2_format *f)
++{
++	struct sunxi_venc_ctx *ctx = sunxi_venc_file2ctx(file);
++	struct vb2_queue *vq, *peer_vq;
++	int ret;
++
++	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
++	if (vb2_is_busy(vq))
++		return -EBUSY;
++
++	/* Changing the raw format resets the coded queue. */
++	peer_vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE);
++	if (vb2_is_busy(peer_vq))
++		return -EBUSY;
++
++	ret = sunxi_venc_try_fmt_vid_out(file, priv, f);
++	if (ret)
++		return ret;
++
++	ctx->src_fmt = f->fmt.pix;
++
++	/* Default visible rect = the whole coded frame (no SPS crop); a
++	 * later VIDIOC_S_SELECTION narrows it to the real picture size. */
++	ctx->crop.left = 0;
++	ctx->crop.top = 0;
++	ctx->crop.width = ctx->src_fmt.width;
++	ctx->crop.height = ctx->src_fmt.height;
++
++	/* Propagate dimensions + colour info to the coded queue. */
++	ctx->dst_fmt.width = ctx->src_fmt.width;
++	ctx->dst_fmt.height = ctx->src_fmt.height;
++	ctx->dst_fmt.colorspace = f->fmt.pix.colorspace;
++	ctx->dst_fmt.xfer_func = f->fmt.pix.xfer_func;
++	ctx->dst_fmt.ycbcr_enc = f->fmt.pix.ycbcr_enc;
++	ctx->dst_fmt.quantization = f->fmt.pix.quantization;
++	sunxi_venc_prepare_format(&ctx->dst_fmt);
++
++	return 0;
++}
++
++/* Frame rate via timeperframe on the OUTPUT queue — feeds rate control. */
++static int sunxi_venc_g_parm(struct file *file, void *priv,
++			     struct v4l2_streamparm *a)
++{
++	struct sunxi_venc_ctx *ctx = sunxi_venc_file2ctx(file);
++
++	if (a->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
++		return -EINVAL;
++
++	a->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
++	a->parm.output.timeperframe.numerator = 1;
++	a->parm.output.timeperframe.denominator = ctx->params.framerate;
++
++	return 0;
++}
++
++static int sunxi_venc_s_parm(struct file *file, void *priv,
++			     struct v4l2_streamparm *a)
++{
++	struct sunxi_venc_ctx *ctx = sunxi_venc_file2ctx(file);
++	struct v4l2_fract *tpf;
++
++	if (a->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
++		return -EINVAL;
++
++	tpf = &a->parm.output.timeperframe;
++	if (tpf->numerator && tpf->denominator)
++		ctx->params.framerate =
++			clamp(tpf->denominator / tpf->numerator, 1U, 240U);
++	else
++		ctx->params.framerate = 30;
++
++	tpf->numerator = 1;
++	tpf->denominator = ctx->params.framerate;
++	a->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
++
++	return 0;
++}
++
++/*
++ * A stateful encoder must let userspace subscribe to V4L2_EVENT_EOS so it
++ * can detect the end of a drain (VIDIOC_ENCODER_CMD STOP).
++ */
++/*
++ * Frame-size enumeration. A stateful encoder must implement this
++ * (v4l2-compliance testEnumFrameSizes). The VE works in 16-pixel
++ * macroblocks; report a stepwise range for both the raw and coded
++ * formats.
++ */
++static int sunxi_venc_enum_framesizes(struct file *file, void *priv,
++				      struct v4l2_frmsizeenum *fsize)
++{
++	if (fsize->index != 0)
++		return -EINVAL;
++	if (fsize->pixel_format != V4L2_PIX_FMT_H264 &&
++	    fsize->pixel_format != V4L2_PIX_FMT_NV12)
++		return -EINVAL;
++
++	fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
++	fsize->stepwise.min_width = 16;
++	fsize->stepwise.max_width = 3840;
++	fsize->stepwise.step_width = 16;
++	fsize->stepwise.min_height = 16;
++	fsize->stepwise.max_height = 2160;
++	fsize->stepwise.step_height = 16;
++	return 0;
++}
++
++static int sunxi_venc_subscribe_event(struct v4l2_fh *fh,
++				      const struct v4l2_event_subscription *sub)
++{
++	switch (sub->type) {
++	case V4L2_EVENT_EOS:
++		return v4l2_event_subscribe(fh, sub, 0, NULL);
++	case V4L2_EVENT_CTRL:
++		return v4l2_ctrl_subscribe_event(fh, sub);
++	default:
++		return -EINVAL;
++	}
++}
++
++static int sunxi_venc_g_selection(struct file *file, void *priv,
++				  struct v4l2_selection *s)
++{
++	struct sunxi_venc_ctx *ctx = sunxi_venc_file2ctx(file);
++
++	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
++		return -EINVAL;
++
++	switch (s->target) {
++	case V4L2_SEL_TGT_CROP:
++		s->r = ctx->crop;
++		break;
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++		s->r.left = 0;
++		s->r.top = 0;
++		s->r.width = ctx->src_fmt.width;
++		s->r.height = ctx->src_fmt.height;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int sunxi_venc_s_selection(struct file *file, void *priv,
++				  struct v4l2_selection *s)
++{
++	struct sunxi_venc_ctx *ctx = sunxi_venc_file2ctx(file);
++
++	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
++		return -EINVAL;
++	if (s->target != V4L2_SEL_TGT_CROP)
++		return -EINVAL;
++
++	/* The visible rect can only shrink the coded frame, never grow it. */
++	s->r.left = 0;
++	s->r.top = 0;
++	if (s->r.width == 0 || s->r.width > ctx->src_fmt.width)
++		s->r.width = ctx->src_fmt.width;
++	if (s->r.height == 0 || s->r.height > ctx->src_fmt.height)
++		s->r.height = ctx->src_fmt.height;
++
++	ctx->crop = s->r;
++
++	return 0;
++}
++
++const struct v4l2_ioctl_ops sunxi_venc_ioctl_ops = {
++	.vidioc_querycap		= sunxi_venc_querycap,
++
++	.vidioc_enum_fmt_vid_cap	= sunxi_venc_enum_fmt_vid_cap,
++	.vidioc_g_fmt_vid_cap		= sunxi_venc_g_fmt_vid_cap,
++	.vidioc_try_fmt_vid_cap		= sunxi_venc_try_fmt_vid_cap,
++	.vidioc_s_fmt_vid_cap		= sunxi_venc_s_fmt_vid_cap,
++
++	.vidioc_enum_fmt_vid_out	= sunxi_venc_enum_fmt_vid_out,
++	.vidioc_g_fmt_vid_out		= sunxi_venc_g_fmt_vid_out,
++	.vidioc_try_fmt_vid_out		= sunxi_venc_try_fmt_vid_out,
++	.vidioc_s_fmt_vid_out		= sunxi_venc_s_fmt_vid_out,
++
++	.vidioc_g_selection		= sunxi_venc_g_selection,
++	.vidioc_s_selection		= sunxi_venc_s_selection,
++
++	.vidioc_reqbufs			= v4l2_m2m_ioctl_reqbufs,
++	.vidioc_querybuf		= v4l2_m2m_ioctl_querybuf,
++	.vidioc_qbuf			= v4l2_m2m_ioctl_qbuf,
++	.vidioc_dqbuf			= v4l2_m2m_ioctl_dqbuf,
++	.vidioc_prepare_buf		= v4l2_m2m_ioctl_prepare_buf,
++	.vidioc_create_bufs		= v4l2_m2m_ioctl_create_bufs,
++	.vidioc_expbuf			= v4l2_m2m_ioctl_expbuf,
++
++	.vidioc_g_parm			= sunxi_venc_g_parm,
++	.vidioc_s_parm			= sunxi_venc_s_parm,
++
++	.vidioc_streamon		= v4l2_m2m_ioctl_streamon,
++	.vidioc_streamoff		= v4l2_m2m_ioctl_streamoff,
++
++	.vidioc_try_encoder_cmd		= v4l2_m2m_ioctl_try_encoder_cmd,
++	.vidioc_encoder_cmd		= v4l2_m2m_ioctl_encoder_cmd,
++
++	.vidioc_enum_framesizes		= sunxi_venc_enum_framesizes,
++	.vidioc_subscribe_event		= sunxi_venc_subscribe_event,
++	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
++};
++
++static int sunxi_venc_queue_setup(struct vb2_queue *vq, unsigned int *nbufs,
++				  unsigned int *nplanes, unsigned int sizes[],
++				  struct device *alloc_devs[])
++{
++	struct sunxi_venc_ctx *ctx = vb2_get_drv_priv(vq);
++	struct v4l2_pix_format *pix_fmt;
++
++	if (V4L2_TYPE_IS_OUTPUT(vq->type))
++		pix_fmt = &ctx->src_fmt;
++	else
++		pix_fmt = &ctx->dst_fmt;
++
++	if (*nplanes) {
++		if (sizes[0] < pix_fmt->sizeimage)
++			return -EINVAL;
++	} else {
++		sizes[0] = pix_fmt->sizeimage;
++		*nplanes = 1;
++	}
++
++	return 0;
++}
++
++static int sunxi_venc_buf_prepare(struct vb2_buffer *vb)
++{
++	struct vb2_queue *vq = vb->vb2_queue;
++	struct sunxi_venc_ctx *ctx = vb2_get_drv_priv(vq);
++	struct v4l2_pix_format *pix_fmt;
++
++	if (V4L2_TYPE_IS_OUTPUT(vq->type))
++		pix_fmt = &ctx->src_fmt;
++	else
++		pix_fmt = &ctx->dst_fmt;
++
++	if (vb2_plane_size(vb, 0) < pix_fmt->sizeimage)
++		return -EINVAL;
++
++	if (V4L2_TYPE_IS_OUTPUT(vq->type))
++		vb2_set_plane_payload(vb, 0, pix_fmt->sizeimage);
++
++	return 0;
++}
++
++static int sunxi_venc_buf_out_validate(struct vb2_buffer *vb)
++{
++	to_vb2_v4l2_buffer(vb)->field = V4L2_FIELD_NONE;
++	return 0;
++}
++
++static void sunxi_venc_buf_queue(struct vb2_buffer *vb)
++{
++	struct sunxi_venc_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++
++	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(vb));
++}
++
++static void sunxi_venc_queue_cleanup(struct vb2_queue *vq, u32 state)
++{
++	struct sunxi_venc_ctx *ctx = vb2_get_drv_priv(vq);
++	struct vb2_v4l2_buffer *vbuf;
++
++	for (;;) {
++		if (V4L2_TYPE_IS_OUTPUT(vq->type))
++			vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
++		else
++			vbuf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
++
++		if (!vbuf)
++			return;
++
++		v4l2_m2m_buf_done(vbuf, state);
++	}
++}
++
++static int sunxi_venc_start_streaming(struct vb2_queue *vq, unsigned int count)
++{
++	struct sunxi_venc_ctx *ctx = vb2_get_drv_priv(vq);
++	struct sunxi_venc_dev *dev = ctx->dev;
++	int ret;
++
++	if (!V4L2_TYPE_IS_OUTPUT(vq->type))
++		return 0;
++
++	ctx->frame_num = 0;
++
++	ret = pm_runtime_resume_and_get(dev->dev);
++	if (ret < 0) {
++		sunxi_venc_queue_cleanup(vq, VB2_BUF_STATE_QUEUED);
++		return ret;
++	}
++
++	ret = sunxi_venc_h264_start(ctx);
++	if (ret) {
++		pm_runtime_put(dev->dev);
++		sunxi_venc_queue_cleanup(vq, VB2_BUF_STATE_QUEUED);
++		return ret;
++	}
++
++	return 0;
++}
++
++static void sunxi_venc_stop_streaming(struct vb2_queue *vq)
++{
++	struct sunxi_venc_ctx *ctx = vb2_get_drv_priv(vq);
++	struct sunxi_venc_dev *dev = ctx->dev;
++
++	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
++		sunxi_venc_h264_stop(ctx);
++		pm_runtime_put(dev->dev);
++	}
++
++	sunxi_venc_queue_cleanup(vq, VB2_BUF_STATE_ERROR);
++}
++
++static const struct vb2_ops sunxi_venc_qops = {
++	.queue_setup		= sunxi_venc_queue_setup,
++	.buf_prepare		= sunxi_venc_buf_prepare,
++	.buf_queue		= sunxi_venc_buf_queue,
++	.buf_out_validate	= sunxi_venc_buf_out_validate,
++	.start_streaming	= sunxi_venc_start_streaming,
++	.stop_streaming		= sunxi_venc_stop_streaming,
++};
++
++int sunxi_venc_queue_init(void *priv, struct vb2_queue *src_vq,
++			  struct vb2_queue *dst_vq)
++{
++	struct sunxi_venc_ctx *ctx = priv;
++	int ret;
++
++	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
++	src_vq->io_modes = VB2_MMAP | VB2_DMABUF | VB2_USERPTR;
++	src_vq->drv_priv = ctx;
++	src_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
++	src_vq->ops = &sunxi_venc_qops;
++	src_vq->mem_ops = &vb2_dma_contig_memops;
++	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	src_vq->lock = &ctx->dev->dev_mutex;
++	src_vq->dev = ctx->dev->dev;
++
++	ret = vb2_queue_init(src_vq);
++	if (ret)
++		return ret;
++
++	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	dst_vq->io_modes = VB2_MMAP | VB2_DMABUF | VB2_USERPTR;
++	dst_vq->drv_priv = ctx;
++	dst_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
++	dst_vq->ops = &sunxi_venc_qops;
++	dst_vq->mem_ops = &vb2_dma_contig_memops;
++	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	dst_vq->lock = &ctx->dev->dev_mutex;
++	dst_vq->dev = ctx->dev->dev;
++
++	return vb2_queue_init(dst_vq);
++}

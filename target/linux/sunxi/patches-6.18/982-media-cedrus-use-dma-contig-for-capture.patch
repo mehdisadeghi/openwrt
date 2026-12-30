@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Sun, 20 Dec 2026 13:35:00 +0100
+Subject: [PATCH] media: cedrus: use CMA contiguous buffers for capture
+
+The sun55i VE address registers only carry 32-bit DMA addresses. With
+vb2_dma_sg the capture/reference buffers can be allocated above 4 GiB
+on 4 GB boards (e.g. Cubie A5E), so the VE reads/writes a truncated
+address and the decode job never completes. Use vb2_dma_contig for the
+capture queue like the output queue so all buffer DMA addresses stay in
+the 32-bit CMA window.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.h
+@@ -260,8 +260,7 @@ static inline dma_addr_t cedrus_buf_addr
+ 					 struct v4l2_pix_format *pix_fmt,
+ 					 unsigned int plane)
+ {
+-	struct sg_table *sgt = vb2_dma_sg_plane_desc(buf, 0);
+-	dma_addr_t addr = sg_dma_address(sgt->sgl);
++	dma_addr_t addr = vb2_dma_contig_plane_dma_addr(buf, 0);
+ 
+ 	return addr + (pix_fmt ? (dma_addr_t)pix_fmt->bytesperline *
+ 	       pix_fmt->height * plane : 0);
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_video.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_video.c
+@@ -612,7 +612,7 @@ int cedrus_queue_init(void *priv, struct
+ 	dst_vq->drv_priv = ctx;
+ 	dst_vq->buf_struct_size = sizeof(struct cedrus_buffer);
+ 	dst_vq->ops = &cedrus_qops;
+-	dst_vq->mem_ops = &vb2_dma_sg_memops;
++	dst_vq->mem_ops = &vb2_dma_contig_memops;
+ 	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+ 	dst_vq->lock = &ctx->dev->dev_mutex;
+ 	dst_vq->dev = ctx->dev->dev;

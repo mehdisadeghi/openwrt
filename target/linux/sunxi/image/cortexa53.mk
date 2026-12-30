@@ -135,7 +135,7 @@ define Device/radxa_cubie-a5e
 	kmod-sound-sun55i-a523-codec kmod-sound-sun50i-dmic \
 	kmod-crypto-sun55i-ce kmod-mailbox-sun55i kmod-typec-axp717 \
 	kmod-devfreq-sunxi-dmcfreq kmod-clk-sun55i-ddr \
-	kmod-sunxi-npu kmod-sunxi-g2d kmod-sunxi-vin kmod-sunxi-ve \
+	kmod-sunxi-npu kmod-sunxi-g2d kmod-sunxi-vin \
 	kmod-video-sun8i-di
   # Fork-only travel-router profile (not for upstreaming): WireGuard VPN,
   # LuCI over HTTPS, BlueZ for the AIC8800 BT, USB tethering / cellular WAN
