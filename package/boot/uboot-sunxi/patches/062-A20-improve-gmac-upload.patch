@@ -1,12 +1,23 @@
-  GNU nano 2.7.4                                                    File: 062-A20-improve-gmac-upload.patch
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenWrt
+Subject: [PATCH] A20: improve gmac upload
+
+Add CONFIG_GMAC_TX_DELAY=1 to the A20-OLinuXino-Lime2 defconfig so the
+DesignWare GMAC transmits with the correct delay on that board.
+
+Signed-off-by: OpenWrt <openwrt@openwrt.org>
+---
+ configs/A20-OLinuXino-Lime2_defconfig | 1 +
+ 1 file changed, 1 insertion(+)
 
 --- a/configs/A20-OLinuXino-Lime2_defconfig
 +++ b/configs/A20-OLinuXino-Lime2_defconfig
-@@ -22,6 +22,7 @@ CONFIG_ETH_DESIGNWARE=y
+@@ -23,7 +23,8 @@
+ CONFIG_ETH_DESIGNWARE=y
  CONFIG_RGMII=y
  CONFIG_MII=y
  CONFIG_SUN7I_GMAC=y
 +CONFIG_GMAC_TX_DELAY=1
- CONFIG_PHY_REALTEK=y
- CONFIG_RTL8211X_PHY_FORCE_MASTER=y
  CONFIG_AXP_ALDO3_VOLT=2800
+ CONFIG_AXP_ALDO3_VOLT_SLOPE_08=y
+ CONFIG_AXP_ALDO3_INRUSH_QUIRK=y
