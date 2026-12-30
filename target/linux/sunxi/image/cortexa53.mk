@@ -125,7 +125,8 @@ define Device/radxa_cubie-a5e
   $(Device/sun55i-a527)
   DEVICE_VENDOR := Radxa
   DEVICE_MODEL := Cubie A5E
-  DEVICE_PACKAGES := kmod-iio-sun20i-gpadc kmod-hwmon-core
+  DEVICE_PACKAGES := kmod-nvme \
+	kmod-iio-sun20i-gpadc kmod-hwmon-core
   SUPPORTED_DEVICES += cubie-a5e
 endef
 TARGET_DEVICES += radxa_cubie-a5e
