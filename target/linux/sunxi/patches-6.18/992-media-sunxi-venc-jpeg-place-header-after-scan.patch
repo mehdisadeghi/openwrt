@@ -1,0 +1,74 @@
+--- a/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_jpeg.c
++++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_jpeg.c
+@@ -421,9 +421,10 @@ static int sunxi_venc_jpeg_encode(struct
+ 				  struct vb2_buffer *src, struct vb2_buffer *dst)
+ {
+ 	struct sunxi_venc_dev *dev = ctx->dev;
+-	u8 lq[64], cq[64];
++	u8 lq[64], cq[64], hdr[1024];
+ 	dma_addr_t in_luma, in_chroma, out;
+-	unsigned int hdr_len, scan_bits, total;
++	unsigned int hdr_len, scan_bits, scan_bytes, total;
++	u8 *buf;
+ 	unsigned int mb_w, mb_h, mb_stride, luma_bytes;
+ 	u8 sampling_h, sampling_v;
+ 	u32 status;
+@@ -442,10 +443,11 @@ static int sunxi_venc_jpeg_encode(struct
+ 
+ 	jpeg_scale_qtbl(jpeg_std_luma_qtbl, lq, ctx->params.quality);
+ 	jpeg_scale_qtbl(jpeg_std_chroma_qtbl, cq, ctx->params.quality);
+-	hdr_len = jpeg_build_header(vb2_plane_vaddr(dst, 0),
+-				    ctx->src_fmt.width, ctx->src_fmt.height,
+-				    sampling_h, sampling_v, ctx->params.mjpeg,
+-				    ctx->params.quality);
++	hdr_len = jpeg_build_header(hdr, ctx->src_fmt.width,
++				    ctx->src_fmt.height, sampling_h, sampling_v,
++				    ctx->params.mjpeg, ctx->params.quality);
++	if (hdr_len > sizeof(hdr))
++		return -EINVAL;
+ 
+ 	writel(VE_CTRL_AVC_ENCODE, dev->base + VE_CTRL);
+ 	writel(VE_MODE_AVC_ENCODE, dev->base + VE_MODE);
+@@ -462,11 +464,10 @@ static int sunxi_venc_jpeg_encode(struct
+ 	sunxi_venc_jpeg_quant_fifo(dev, lq, cq);
+ 
+ 	writel(0, dev->base + VE_JPEG_VLE_OFFSET);
+-	writel((out + hdr_len) >> 8, dev->base + VE_JPEG_VLE_ADDR);
++	writel(out >> 8, dev->base + VE_JPEG_VLE_ADDR);
+ 	writel((out + ctx->dst_fmt.sizeimage - 1) >> 8,
+ 	       dev->base + VE_JPEG_VLE_END);
+-	writel((ctx->dst_fmt.sizeimage - hdr_len) * 8,
+-	       dev->base + VE_JPEG_VLE_MAX);
++	writel(ctx->dst_fmt.sizeimage * 8, dev->base + VE_JPEG_VLE_MAX);
+ 
+ 	/*
+ 	 * QP control word (vendor JpegEncMainFrame+0x950): bit31|bit30 set,
+@@ -513,11 +514,23 @@ static int sunxi_venc_jpeg_encode(struct
+ 	}
+ 
+ 	scan_bits = readl(dev->base + VE_JPEG_VLE_LENGTH);
+-	if (scan_bits == 0 || scan_bits > (ctx->dst_fmt.sizeimage - hdr_len) * 8)
+-		scan_bits = (ctx->dst_fmt.sizeimage - hdr_len) * 8;
+-	total = hdr_len + DIV_ROUND_UP(scan_bits, 8) + 2;
+-	((u8 *)vb2_plane_vaddr(dst, 0))[total - 2] = 0xff;
+-	((u8 *)vb2_plane_vaddr(dst, 0))[total - 1] = M_EOI;
++	if (scan_bits == 0 || scan_bits > ctx->dst_fmt.sizeimage * 8)
++		scan_bits = ctx->dst_fmt.sizeimage * 8;
++	scan_bytes = DIV_ROUND_UP(scan_bits, 8);
++	if (hdr_len + scan_bytes + 2 > ctx->dst_fmt.sizeimage)
++		scan_bytes = ctx->dst_fmt.sizeimage - hdr_len - 2;
++
++	/*
++	 * The JPEG engine emits the entropy scan at the start of the VLE
++	 * window. Move it behind the software marker header and prepend the
++	 * header afterwards.
++	 */
++	buf = vb2_plane_vaddr(dst, 0);
++	memmove(buf + hdr_len, buf, scan_bytes);
++	memcpy(buf, hdr, hdr_len);
++	total = hdr_len + scan_bytes + 2;
++	buf[total - 2] = 0xff;
++	buf[total - 1] = M_EOI;
+ 	return total;
+ }
+ 
