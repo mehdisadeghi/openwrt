@@ -707,6 +707,22 @@ endef
 $(eval $(call KernelPackage,phy-motorcomm))
 
 
+define KernelPackage/phy-maxio
+  SUBMENU:=$(NETWORK_DEVICES_MENU)
+  TITLE:=Maxio Ethernet PHYs
+  DEPENDS:=+kmod-libphy
+  KCONFIG:=CONFIG_MAXIO_PHY
+  FILES:=$(LINUX_DIR)/drivers/net/phy/maxio.ko
+  AUTOLOAD:=$(call AutoLoad,18,maxio,1)
+endef
+
+define KernelPackage/phy-maxio/description
+  Supports the Maxio MAE0621A Gigabit Ethernet PHYs.
+endef
+
+$(eval $(call KernelPackage,phy-maxio))
+
+
 define KernelPackage/dwmac-motorcomm
   SUBMENU:=$(NETWORK_DEVICES_MENU)
   TITLE:=Motorcomm PCI DWMAC support
