@@ -39,7 +39,7 @@ endef
 
 define Build/Prepare
 	$(Build/Prepare/Default)
-	tar xvfj $(DL_DIR)/$(PKG_DATA_FILENAME) -C $(PKG_BUILD_DIR)
+	$(TAR) -xvjf $(DL_DIR)/$(PKG_DATA_FILENAME) -C $(PKG_BUILD_DIR)
 	#remove devices with unsupported modes
 	for filevar in $(PKG_BUILD_DIR)/$(PKG_DATA_PATH)/usb_modeswitch.d/* ; \
 	do \
