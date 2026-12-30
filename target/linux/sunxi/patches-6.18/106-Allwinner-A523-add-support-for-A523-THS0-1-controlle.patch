@@ -224,7 +224,7 @@ Signed-off-by: Mikhail Kalashnikov <iuncuim@gmail.com>
 +			thermal-sensors = <&ths1 2>;
 +			sustainable-power = <2400>;
 +
-+			gpu-trips {
++			trips {
 +				gpu_temp_threshold: gpu-trip-0 {
 +					temperature = <60000>;
 +					type = "passive";
