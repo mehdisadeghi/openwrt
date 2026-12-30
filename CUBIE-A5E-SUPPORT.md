@@ -58,19 +58,19 @@ run on the Cubie A5E board with this image (GStreamer `v4l2sl*dec` or FFmpeg
 | VP8 decode | Yes | `cedrus` | 320×240 | `v4l2slvp8dec` rc=0 |
 | MPEG-2 decode MP@HL | Yes | `cedrus` | 320×240 | `v4l2slmpeg2dec` rc=0 |
 | MPEG-1/4 ASP, H.263, AVS/AVS+ decode | Yes | None | — | Not implemented |
-| VP9 decode P0/P2, L6.1, 4K@60 | Yes | None | — | Cedar VE internal block at 0x01c0e000, but no register map in local trees; google-ve 0x01c0d000 block is dead on T527 (no clocks/DT) — not implemented; software fallback only |
-| JPEG decode | Yes | `cedrus` (patch 987) | Format enumeration only | DECJPEG block 0x0e00; internal offsets unverified; first QBUF failed, hardware validation pending |
+| VP9 decode P0/P2, L6.1, 4K@60 | Yes | None | — | Vendor map recovered: Cedar VE group 5 at `VE+0x500`, TOP group 0, status `0x38` bit0; skeleton/spec saved in `/tmp/basalt-11`; not yet integrated |
+| JPEG decode | Yes | `cedrus` (patches 987, 991) | Format enumeration only; registers fixed from libawmjpeg | DECJPEG `0x0e00`; max-sampling MCU size, full trigger mapping, VLD addr/end fixed; request-API hardware test pending |
 | AV1 decode/encode | **No** | None | — | Not present in A523 manual or product page (no AV1 in hardware); software only |
 | H.264 encode BP/MP/HP, ≤4096×4096, 4K@25 | Yes | `sunxi-venc` | 320×240, 720p, 1080p, 4K (5 frames, default buffers) | MPEG-TS/Annex-B; FFmpeg `h264_v4l2m2m` lacks extradata for MKV/MP4. 4K requires CMA raised to 512 MiB (patch 986 config) |
-| HEVC encode | **No** (manual lists only H.264 + JPEG encode) | None | — | Definitive hardware/archive audit in `/tmp/basalt-5`; not implemented |
-| JPEG/MJPEG encode, baseline, 4K@15 | Yes | `sunxi-venc` JPEG sibling (patch 986) | Node/formats/controls enumerate; first encode attempt timed out (`INT_STA=0`) | ENCPP/JPEG block 0xa00; trigger/bitstream/input-packing registers unverified; validation pending |
+| HEVC encode | **Vendor stack yes** (`libvenc_h265.so` is a real T527 encoder; manual only lists H.264 + JPEG) | None | — | Vendor image has full H265 encoder/RC/bitstream lib; no hardware trace yet; mainline driver not implemented |
+| JPEG/MJPEG encode, baseline, 4K@15 | Yes | `sunxi-venc` JPEG sibling (patches 986, 990, 992–995) | 320×240 JPEG + MJPEG, host decode clean; quality 10/50/90 sizes 3700/7613/15705 B; MJPEG omits JFIF; H264 still passes | Uses ENC group 10 (`0xb00`), ENCPP `0xa00`, quant FIFO `0xbe4`; 4K not yet timed |
 | Scaling / rotation / post-processing | In Display Engine, not VE | DE3.5 UI VSU8 plane scaler (patch 988) | Driver builds/boots; hardware plane-scale test pending; GStreamer software scale pass | VE 0xF00 block has no usable register map; DE VSU8 offsets/tables BSP-derived |
 | Rate control | CBR/VBR/FIXEDQP/QVBR/AVBR + ROI≤8 | CBR/VBR/FIXEDQP + QP window + dynamic framerate, persistent controls | Bitrate scaling, CBR mode set/get, fixed-QP 0 path, control round-trip tested | QVBR/AVBR/ROI/OSD need register map; not wired |
 | Concurrent decode+encode | Shared VE | `sunxi-venc`/cedrus hooks | Yes (3 iterations) | No encode timeouts or IRQ storms |
 
 ## Implementation layout
 
-- Kernel patches: `target/linux/sunxi/patches-6.18/` (base bring-up + parity ranges `935–943`, `950–973`; HDMI bring-up fixes in `974`; mainline VE support in `975–985`; encoder RC/JPEG, JPEG decoder and DE scaling drivers in `986–988`).
+- Kernel patches: `target/linux/sunxi/patches-6.18/` (base bring-up + parity ranges `935–943`, `950–973`; HDMI bring-up fixes in `974`; mainline VE support in `975–985`; encoder RC/JPEG, JPEG decoder and DE scaling drivers in `986–988`; vendor-derived JPEG encoder/decoder fixes in `989–995`).
 - OpenWrt kmods: `target/linux/sunxi/modules.mk`, `target/linux/sunxi/image/cortexa53.mk`.
 - Out-of-tree kernel packages: `package/kernel/aic8800/` and `package/kernel/sunxi-{npu,g2d,vin}/` — kept separate so kernel rebases remain clean. The legacy vendor `sunxi-ve` package remains in the tree but is not selected in the Cubie A5E image.
 - Config fragments: `target/linux/sunxi/config-6.18`, `target/linux/sunxi/cortexa53/config-6.18`.
@@ -81,7 +81,7 @@ run on the Cubie A5E board with this image (GStreamer `v4l2sl*dec` or FFmpeg
 - **DSI panel:** controller/PHY ready; panel-specific DT/init not provided.
 - **DDR devfreq:** depends on SCP/SMC `/dram` firmware support; driver no-ops safely when absent.
 - **NPU/VIN/G2D:** kernel drivers present; full use requires Allwinner userspace/libnpu stacks and (for camera) a connected sensor.
-- **Video Engine missing/partial codecs:** VP9 has no register map; JPEG decode/encode and DE plane scaling drivers are present in patches `986–988` but hardware register validation is incomplete (JPEG encode first attempt timed out; JPEG decode first QBUF failed; scaling not yet exercised on a display). AV1 and HEVC encode are not in the A523 hardware. ROI/QVBR/AVBR rate control remains unprogrammed. See the Video Engine support matrix above.
+- **Video Engine missing/partial codecs:** JPEG/MJPEG encode is now hardware-validated; JPEG decode has its vendor-derived register map but needs a V4L2 request-API test; VP9 has a recovered vendor register map (group 5 at VE+0x500) but no integrated driver; DE plane scaling is not yet exercised on a display. HEVC encode exists in the vendor T527 stack (`libvenc_h265.so`) but has no mainline driver/trace; AV1 is absent. ROI/QVBR/AVBR rate control remains unprogrammed. See the Video Engine support matrix above.
 
 ## Status
 
