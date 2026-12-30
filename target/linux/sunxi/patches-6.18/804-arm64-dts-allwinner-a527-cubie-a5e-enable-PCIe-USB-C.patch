@@ -12,9 +12,9 @@ Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
 
 --- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
 +++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
-@@ -116,6 +116,39 @@
- 		#sound-dai-cells = <0>;
- 		compatible = "linux,spdif-dit";
+@@ -83,6 +83,39 @@
+ 		gpio = <&r_pio 0 8 GPIO_ACTIVE_HIGH>;	/* PL8 */
+ 		enable-active-high;
  	};
 +
 +	reg_pcie_vcc3v3: regulator-pcie-vcc3v3 {
@@ -51,10 +51,10 @@ Signed-off-by: Zoltan HERPAI <wigyori@uid0.hu>
 +	};
  };
  
- &ehci0 {
-@@ -470,3 +503,28 @@
- 	usb1_vbus-supply = <&reg_usb_vbus>;
- 	status = "okay";
+ &cpu0 {
+@@ -513,3 +546,28 @@
+ 	/delete-node/ opp-1800000000;
+ 	/delete-node/ opp-1992000000;
  };
 +
 +/* PCIE and USB Switch */
