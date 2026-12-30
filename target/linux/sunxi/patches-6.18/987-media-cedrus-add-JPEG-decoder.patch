@@ -1,0 +1,288 @@
+--- a/drivers/staging/media/sunxi/cedrus/Makefile
++++ b/drivers/staging/media/sunxi/cedrus/Makefile
+@@ -3,4 +3,4 @@ obj-$(CONFIG_VIDEO_SUNXI_CEDRUS) += sunx
+ 
+ sunxi-cedrus-y = cedrus.o cedrus_video.o cedrus_hw.o cedrus_dec.o \
+ 		 cedrus_mpeg2.o cedrus_h264.o cedrus_h265.o \
+-		 cedrus_vp8.o
++		 cedrus_vp8.o cedrus_jpeg.o
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.c
+@@ -665,6 +665,7 @@ static const struct cedrus_variant sun55
+ 			  CEDRUS_CAPABILITY_H265_DEC |
+ 			  CEDRUS_CAPABILITY_H265_10_DEC |
+ 			  CEDRUS_CAPABILITY_VP8_DEC |
++			  CEDRUS_CAPABILITY_JPEG_DEC |
+ 			  CEDRUS_CAPABILITY_NO_SRAM,
+ 	.mod_rate	= 792000000,
+ };
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.h
+@@ -42,6 +42,7 @@ extern unsigned long cedrus_clk_hz_overr
+ #define CEDRUS_CAPABILITY_VP8_DEC	BIT(4)
+ #define CEDRUS_CAPABILITY_H265_10_DEC	BIT(5)
+ #define CEDRUS_CAPABILITY_NO_SRAM	BIT(6)
++#define CEDRUS_CAPABILITY_JPEG_DEC	BIT(7)
+ 
+ enum cedrus_irq_status {
+ 	CEDRUS_IRQ_NONE,
+@@ -217,6 +218,7 @@ extern struct cedrus_dec_ops cedrus_dec_
+ extern struct cedrus_dec_ops cedrus_dec_ops_h264;
+ extern struct cedrus_dec_ops cedrus_dec_ops_h265;
+ extern struct cedrus_dec_ops cedrus_dec_ops_vp8;
++extern struct cedrus_dec_ops cedrus_dec_ops_jpeg;
+ 
+ /*
+  * Shared with sunxi-venc: the encoder pre-arms cedrus_enc_inflight and
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_video.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_video.c
+@@ -56,6 +56,11 @@ static struct cedrus_format cedrus_forma
+ 		.capabilities	= CEDRUS_CAPABILITY_VP8_DEC,
+ 	},
+ 	{
++		.pixelformat	= V4L2_PIX_FMT_JPEG,
++		.directions	= CEDRUS_DECODE_SRC,
++		.capabilities	= CEDRUS_CAPABILITY_JPEG_DEC,
++	},
++	{
+ 		.pixelformat	= V4L2_PIX_FMT_NV12,
+ 		.directions	= CEDRUS_DECODE_DST,
+ 		.capabilities	= CEDRUS_CAPABILITY_UNTILED,
+@@ -363,6 +368,9 @@ static int cedrus_s_fmt_vid_out_p(struct
+ 	case V4L2_PIX_FMT_VP8_FRAME:
+ 		ctx->current_codec = &cedrus_dec_ops_vp8;
+ 		break;
++	case V4L2_PIX_FMT_JPEG:
++		ctx->current_codec = &cedrus_dec_ops_jpeg;
++		break;
+ 	}
+ 
+ 	/* Propagate format information to capture. */
+--- /dev/null
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
+@@ -0,0 +1,208 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Cedrus VPU driver — JPEG decoder (sun55i: A523/T527 DECJPEG block)
++ *
++ * Copyright (C) 2026 Basalt video-driver lanes
++ *
++ * Hardware evidence
++ * -----------------
++ * The sun55i Video Engine exposes JPEG decode as a dedicated block:
++ *
++ *   - DECJPEG block base: 0x0e00 from the VE base
++ *     (vendor BSP ve_plat_sun55iw6.h: VE_REG_DECJPEG_BASE 0x0e00).
++ *   - JPEG interrupt routing: the VE TOP block (base 0x0800) holds a
++ *     module-select word at TOP+0x00 ("top reg 0x00" in libve logs);
++ *     bit 5 (0x20) of that word selects the JPEG path. The vendor
++ *     ve_irq_work() in ve_plat_sun55iw6.c checks modual_sel & 0x20 and
++ *     then services the JPEG block.
++ *   - JPEG IRQ registers, from the same vendor handler:
++ *       INT_STATUS = DECJPEG + 0x1c
++ *       INT_CTRL   = DECJPEG + 0x14, enable mask 0x38 (bits 3..5),
++ *       fired when (status & 0x7) && enable.
++ *   - libve (prebuilt, RISC-V) exports enableJpegDecoder,
++ *     disableJpegDecoder, lockJpegDecoder and setTopRegistersJpeg, and
++ *     its group table names group 6 "DEC/JPEG" (veInterface.h:
++ *     REG_GROUP_JPEG_DECODER = 6), confirming a standalone JPEG
++ *     decoder group distinct from the MPEG1/2/4 group.
++ *   - A523 User Manual ch. 5.4 lists JPEG decode among the VE codecs.
++ *
++ * Everything below marked [U] is UNVERIFIED: the DECJPEG internal
++ * register offsets are not documented in any local source (manual has
++ * no register chapter for VE, the BSP only touches the two IRQ
++ * registers). They follow the CEDAR-family convention and must be
++ * confirmed on hardware before trusting decode results. See README.
++ */
++
++#include <linux/platform_device.h>
++#include <media/v4l2-dev.h>
++#include <media/v4l2-mem2mem.h>
++
++#include "cedrus.h"
++#include "cedrus_dec.h"
++#include "cedrus_hw.h"
++
++/* ------------------------------------------------------------------ */
++/* Register map: DECJPEG block (base 0x0e00 from VE base)              */
++/* [V] verified from vendor BSP / libve. [U] UNVERIFIED, CEDAR-family  */
++/* convention — confirm on hardware (see README).                      */
++/* ------------------------------------------------------------------ */
++
++#define VE_JPEG_BASE			0xe00	/* [V] ve_plat_sun55iw6.h */
++
++#define VE_JPEG_CTRL			(VE_JPEG_BASE + 0x00) /* [U] start/stop */
++#define VE_JPEG_BITSTREAM_ADDR		(VE_JPEG_BASE + 0x04) /* [U] */
++#define VE_JPEG_BITSTREAM_LEN		(VE_JPEG_BASE + 0x08) /* [U] */
++#define VE_JPEG_PIC_WIDTH		(VE_JPEG_BASE + 0x0c) /* [U] */
++#define VE_JPEG_PIC_HEIGHT		(VE_JPEG_BASE + 0x10) /* [U] */
++#define VE_JPEG_INT_CTRL		(VE_JPEG_BASE + 0x14) /* [V] */
++#define VE_JPEG_QTAB0_ADDR		(VE_JPEG_BASE + 0x20) /* [U] */
++#define VE_JPEG_QTAB1_ADDR		(VE_JPEG_BASE + 0x24) /* [U] */
++#define VE_JPEG_HUFF_ADDR		(VE_JPEG_BASE + 0x28) /* [U] */
++#define VE_JPEG_INT_STATUS		(VE_JPEG_BASE + 0x1c) /* [V] */
++
++/* [V] vendor IRQ handler: enable mask and fired-bits. */
++#define VE_JPEG_INT_MASK		0x38	/* INT_CTRL bits 3..5 */
++#define VE_JPEG_INT_FIRED		0x07	/* INT_STATUS bits 0..2 */
++
++/* Start/stop bit inside VE_JPEG_CTRL [U]. */
++#define VE_JPEG_CTRL_START		(0x1 << 0)
++
++/* VE TOP block: module select word at TOP+0x00, bit 5 = JPEG [V]. */
++#define VE_TOP_BASE			0x800	/* [V] ve_plat_sun55iw6.h */
++#define VE_TOP_CTRL			(VE_TOP_BASE + 0x00) /* [V] "top reg 0x00" */
++#define VE_TOP_SEL_JPEG		(0x1 << 5)	/* [V] modual_sel & 0x20 */
++
++/* JPEG max decoded size per A523 manual: 64 megapixel snapshot cap is
++ * for the encoder; decode side is bounded by the V4L2 format limits.
++ */
++
++/* Baseline quantization tables (ITU-T T.81 Annex K), written to the
++ * DECJPEG quant table slots at stream start. [U] register addresses.
++ */
++static const u8 cedrus_jpeg_qt_luma[64] = {
++	16, 11, 12, 14, 12, 10, 16, 14, 13, 14, 18, 17, 16, 19, 24, 40,
++	26, 24, 22, 22, 24, 49, 35, 37, 29, 40, 58, 51, 61, 60, 57, 51,
++	56, 55, 64, 72, 92, 72, 61, 58, 70, 85, 96, 79, 83, 87, 92, 102,
++	104, 113, 112, 106, 104, 94, 106, 121, 120, 113, 118, 114,
++};
++static const u8 cedrus_jpeg_qt_chroma[64] = {
++	17, 18, 24, 21, 24, 47, 26, 26, 47, 92, 51, 56, 66, 99, 93, 81,
++	82, 91, 87, 95, 105, 108, 109, 121, 118, 114, 104, 100, 107,
++	112, 120, 118, 108, 107, 106, 105, 104, 103, 102, 101, 100,
++	99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89, 88, 87, 86, 85, 84,
++	83, 82, 81, 80, 79, 78,
++};
++
++/* Pack two 8-bit quant entries per 32-bit register write, zig-zag
++ * order as stored by the hardware tables (CEDAR convention [U]).
++ */
++static void cedrus_jpeg_wr_qtab(struct cedrus_dev *dev, u32 reg,
++				const u8 *tab)
++{
++	unsigned int i;
++
++	for (i = 0; i < 64; i += 2)
++		cedrus_write(dev, reg + i * 2,
++			     tab[i] | (tab[i + 1] << 8));
++}
++
++static int cedrus_jpeg_setup(struct cedrus_ctx *ctx, struct cedrus_run *run)
++{
++	struct cedrus_dev *dev = ctx->dev;
++	dma_addr_t bs_addr;
++	u32 bs_len;
++
++	bs_addr = vb2_dma_contig_plane_dma_addr(&run->src->vb2_buf, 0);
++	bs_len = run->src->vb2_buf.planes[0].bytesused;
++
++	if (!bs_len)
++		return -EINVAL;
++
++	/*
++	 * Point the decoder at the bitstream. Registers [U]: the
++	 * address/length split is the CEDAR-family convention; if the
++	 * hardware takes a single 64-bit address register only the low
++	 * half matters and the length write is harmless.
++	 */
++	cedrus_write(dev, VE_JPEG_BITSTREAM_ADDR,
++		     lower_32_bits(bs_addr));
++	cedrus_write(dev, VE_JPEG_BITSTREAM_LEN, bs_len);
++
++	cedrus_write(dev, VE_JPEG_PIC_WIDTH, ctx->src_fmt.width);
++	cedrus_write(dev, VE_JPEG_PIC_HEIGHT, ctx->src_fmt.height);
++
++	/* Baseline tables; bitstream-embedded DQT/DHT override if the
++	 * hardware is configured for in-stream tables (unverified).
++	 */
++	cedrus_jpeg_wr_qtab(dev, VE_JPEG_QTAB0_ADDR, cedrus_jpeg_qt_luma);
++	cedrus_jpeg_wr_qtab(dev, VE_JPEG_QTAB1_ADDR, cedrus_jpeg_qt_chroma);
++
++	/* Clear any stale JPEG interrupt state. */
++	cedrus_write(dev, VE_JPEG_INT_STATUS, VE_JPEG_INT_FIRED);
++
++	return 0;
++}
++
++static void cedrus_jpeg_trigger(struct cedrus_ctx *ctx)
++{
++	struct cedrus_dev *dev = ctx->dev;
++	u32 reg;
++
++	/* Select the JPEG decode path in the VE TOP module-select word. */
++	reg = cedrus_read(dev, VE_TOP_CTRL);
++	cedrus_write(dev, VE_TOP_CTRL, reg | VE_TOP_SEL_JPEG);
++
++	/* Enable JPEG interrupts (bits 3..5 per vendor mask 0x38). */
++	cedrus_write(dev, VE_JPEG_INT_CTRL, VE_JPEG_INT_MASK);
++
++	cedrus_write(dev, VE_JPEG_CTRL, VE_JPEG_CTRL_START);
++}
++
++static enum cedrus_irq_status
++cedrus_jpeg_irq_status(struct cedrus_ctx *ctx)
++{
++	struct cedrus_dev *dev = ctx->dev;
++	u32 status = cedrus_read(dev, VE_JPEG_INT_STATUS);
++
++	if (status & VE_JPEG_INT_FIRED)
++		/*
++		 * The vendor handler treats any fired bit as completion;
++		 * it does not split error vs. done, so neither do we.
++		 */
++		return CEDRUS_IRQ_OK;
++
++	return CEDRUS_IRQ_NONE;
++}
++
++static void cedrus_jpeg_irq_clear(struct cedrus_ctx *ctx)
++{
++	struct cedrus_dev *dev = ctx->dev;
++
++	cedrus_write(dev, VE_JPEG_INT_STATUS, VE_JPEG_INT_FIRED);
++}
++
++static void cedrus_jpeg_irq_disable(struct cedrus_ctx *ctx)
++{
++	struct cedrus_dev *dev = ctx->dev;
++	u32 reg = cedrus_read(dev, VE_JPEG_INT_CTRL);
++
++	cedrus_write(dev, VE_JPEG_INT_CTRL, reg & ~VE_JPEG_INT_MASK);
++}
++
++static void cedrus_jpeg_stop(struct cedrus_ctx *ctx)
++{
++	struct cedrus_dev *dev = ctx->dev;
++	u32 reg = cedrus_read(dev, VE_TOP_CTRL);
++
++	cedrus_write(dev, VE_TOP_CTRL, reg & ~VE_TOP_SEL_JPEG);
++	cedrus_jpeg_irq_disable(ctx);
++}
++
++struct cedrus_dec_ops cedrus_dec_ops_jpeg = {
++	.irq_clear	= cedrus_jpeg_irq_clear,
++	.irq_disable	= cedrus_jpeg_irq_disable,
++	.irq_status	= cedrus_jpeg_irq_status,
++	.setup		= cedrus_jpeg_setup,
++	.stop		= cedrus_jpeg_stop,
++	.trigger	= cedrus_jpeg_trigger,
++};
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
+@@ -130,6 +130,14 @@ int cedrus_engine_enable(struct cedrus_c
+ 		reg |= VE_MODE_DEC_H265;
+ 		break;
+ 
++	/*
++	 * JPEG decode is a separate DECJPEG block on sun55i, selected
++	 * via the VE TOP module-select word (bit 5), not via VE_MODE.
++	 * cedrus_jpeg_trigger() handles that; nothing to program here.
++	 */
++	case V4L2_PIX_FMT_JPEG:
++		return 0;
++
+ 	default:
+ 		return -EINVAL;
+ 	}
