@@ -1,0 +1,1572 @@
+--- a/drivers/staging/media/sunxi/sunxi-venc/Makefile
++++ b/drivers/staging/media/sunxi/sunxi-venc/Makefile
+@@ -1,4 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0
+ obj-$(CONFIG_VIDEO_SUNXI_VENC) += sunxi-venc.o
+ 
+-sunxi-venc-y = sunxi_venc.o sunxi_venc_video.o sunxi_venc_h264.o sunxi_venc_ctrls.o
++sunxi-venc-y = sunxi_venc.o sunxi_venc_video.o sunxi_venc_h264.o sunxi_venc_ctrls.o sunxi_venc_jpeg.o
+--- a/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc.c
++++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc.c
+@@ -440,6 +440,12 @@ static int sunxi_venc_probe(struct platf
+ 		goto err_m2m_mc;
+ 	}
+ 
++	/* JPEG/MJPEG sibling device shares this VE instance. */
++	ret = sunxi_venc_jpeg_hw_init(dev);
++	if (ret)
++		v4l2_warn(&dev->v4l2_dev,
++			  "JPEG encoder device unavailable: %d\n", ret);
++
+ 	return 0;
+ 
+ err_m2m_mc:
+@@ -460,6 +466,8 @@ static void sunxi_venc_remove(struct pla
+ {
+ 	struct sunxi_venc_dev *dev = platform_get_drvdata(pdev);
+ 
++	sunxi_venc_jpeg_hw_exit(dev);
++
+ 	if (media_devnode_is_registered(dev->mdev.devnode)) {
+ 		media_device_unregister(&dev->mdev);
+ 		v4l2_m2m_unregister_media_controller(dev->m2m_dev);
+--- a/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc.h
++++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc.h
+@@ -23,6 +23,15 @@
+ 
+ #define SUNXI_VENC_NAME		"sunxi-venc"
+ 
++/*
++ * Driver-private controls in the V4L2_CID_USER_BASE space. The standard
++ * V4L2 MPEG control set has no frame-rate control for stateful encoders,
++ * and the rate-control budget (bitrate / framerate) must follow mid-stream
++ * changes, so the encoder framerate is exposed here.
++ */
++#define V4L2_CID_USER_SUNXI_VENC_BASE		(V4L2_CID_USER_BASE + 0x1230)
++#define V4L2_CID_USER_SUNXI_VENC_FRAMERATE	(V4L2_CID_USER_SUNXI_VENC_BASE + 0)
++
+ #define SUNXI_VENC_MIN_WIDTH	16U
+ #define SUNXI_VENC_MIN_HEIGHT	16U
+ #define SUNXI_VENC_MAX_WIDTH	3840U
+@@ -37,6 +46,24 @@ struct sunxi_venc_fmt {
+ 	u32	directions;
+ };
+ 
++/*
++ * Encode parameters, fed by the V4L2 control handler (sunxi_venc_ctrls.c).
++ * H264 profile/level/entropy affect the SPS/PPS and only take effect at the
++ * start of a stream; bitrate / QP / GOP are consumed per frame.
++ */
++struct sunxi_venc_params {
++	unsigned int	gop_size;	/* frames between IDRs */
++	unsigned int	bitrate;	/* target bitrate, bits/s (0 = fixed QP) */
++	unsigned int	framerate;	/* fps, for rate-control budgeting */
++	bool		cbr;		/* true = CBR, false = VBR */
++	unsigned int	qp_i, qp_p;	/* fixed / seed QP for I and P frames */
++	unsigned int	qp_min, qp_max;	/* rate-control QP bounds */
++	unsigned int	profile_idc;	/* H264 profile_idc (66/77/100) */
++	unsigned int	constraints;	/* SPS constraint_set flags byte */
++	unsigned int	level_idc;	/* H264 level_idc */
++	bool		cabac;		/* entropy: true = CABAC, false = CAVLC */
++};
++
+ struct sunxi_venc_dev {
+ 	struct v4l2_device	v4l2_dev;
+ 	struct video_device	vfd;
+@@ -56,6 +83,15 @@ struct sunxi_venc_dev {
+ 	struct reset_control	*rstc;
+ 
+ 	int			irq;
++
++	/* JPEG/MJPEG sibling device (sunxi_venc_jpeg.c). Shares clocks,
++	 * register map, VE semaphore and the cedrus-owned IRQ line. */
++	struct video_device	jpeg_vfd;
++	struct v4l2_m2m_dev	*jpeg_m2m_dev;
++
++	/* Last control values persist across open/release. */
++	struct sunxi_venc_params	saved_params;
++	bool			params_saved;
+ };
+ 
+ /*
+@@ -69,24 +105,6 @@ struct sunxi_venc_buf {
+ 	size_t		size;
+ };
+ 
+-/*
+- * Encode parameters, fed by the V4L2 control handler (sunxi_venc_ctrls.c).
+- * H264 profile/level/entropy affect the SPS/PPS and only take effect at the
+- * start of a stream; bitrate / QP / GOP are consumed per frame.
+- */
+-struct sunxi_venc_params {
+-	unsigned int	gop_size;	/* frames between IDRs */
+-	unsigned int	bitrate;	/* target bitrate, bits/s (0 = fixed QP) */
+-	unsigned int	framerate;	/* fps, for rate-control budgeting */
+-	bool		cbr;		/* true = CBR, false = VBR */
+-	unsigned int	qp_i, qp_p;	/* fixed / seed QP for I and P frames */
+-	unsigned int	qp_min, qp_max;	/* rate-control QP bounds */
+-	unsigned int	profile_idc;	/* H264 profile_idc (66/77/100) */
+-	unsigned int	constraints;	/* SPS constraint_set flags byte */
+-	unsigned int	level_idc;	/* H264 level_idc */
+-	bool		cabac;		/* entropy: true = CABAC, false = CAVLC */
+-};
+-
+ struct sunxi_venc_ctx {
+ 	struct v4l2_fh			fh;
+ 	struct sunxi_venc_dev		*dev;
+@@ -152,6 +170,7 @@ int sunxi_venc_hw_resume(struct device *
+ 
+ /* sunxi_venc_h264.c — encoder core */
+ int sunxi_venc_h264_start(struct sunxi_venc_ctx *ctx);
++void sunxi_venc_h264_rc_resync(struct sunxi_venc_ctx *ctx);
+ void sunxi_venc_h264_stop(struct sunxi_venc_ctx *ctx);
+ int sunxi_venc_h264_encode(struct sunxi_venc_ctx *ctx,
+ 			   struct vb2_buffer *src, struct vb2_buffer *dst);
+@@ -160,4 +179,8 @@ bool sunxi_venc_h264_frame_is_idr(struct
+ /* sunxi_venc_ctrls.c — V4L2 control handler */
+ int sunxi_venc_ctrls_setup(struct sunxi_venc_ctx *ctx);
+ 
++/* sunxi_venc_jpeg.c — JPEG/MJPEG encoder device */
++int sunxi_venc_jpeg_hw_init(struct sunxi_venc_dev *dev);
++void sunxi_venc_jpeg_hw_exit(struct sunxi_venc_dev *dev);
++
+ #endif /* _SUNXI_VENC_H_ */
+--- a/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_ctrls.c
++++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_ctrls.c
+@@ -7,6 +7,9 @@
+  * are consumed per frame by the encoder core (sunxi_venc_h264.c).
+  */
+ 
++#include <linux/minmax.h>
++#include <linux/swap.h>
++
+ #include <media/v4l2-ctrls.h>
+ 
+ #include "sunxi_venc.h"
+@@ -33,6 +36,39 @@ static unsigned int sunxi_venc_level_idc
+ 	}
+ }
+ 
++/* Map H264 level_idc back to the V4L2 menu index (for re-open defaults). */
++static unsigned int sunxi_venc_level_menu(unsigned int idc)
++{
++	switch (idc) {
++	case 10: return V4L2_MPEG_VIDEO_H264_LEVEL_1_0;
++	case 11: return V4L2_MPEG_VIDEO_H264_LEVEL_1B;
++	case 12: return V4L2_MPEG_VIDEO_H264_LEVEL_1_2;
++	case 13: return V4L2_MPEG_VIDEO_H264_LEVEL_1_3;
++	case 20: return V4L2_MPEG_VIDEO_H264_LEVEL_2_0;
++	case 21: return V4L2_MPEG_VIDEO_H264_LEVEL_2_1;
++	case 22: return V4L2_MPEG_VIDEO_H264_LEVEL_2_2;
++	case 30: return V4L2_MPEG_VIDEO_H264_LEVEL_3_0;
++	case 31: return V4L2_MPEG_VIDEO_H264_LEVEL_3_1;
++	case 32: return V4L2_MPEG_VIDEO_H264_LEVEL_3_2;
++	case 40: return V4L2_MPEG_VIDEO_H264_LEVEL_4_0;
++	case 41: return V4L2_MPEG_VIDEO_H264_LEVEL_4_1;
++	case 42: return V4L2_MPEG_VIDEO_H264_LEVEL_4_2;
++	default: return V4L2_MPEG_VIDEO_H264_LEVEL_3_0;
++	}
++}
++
++static unsigned int sunxi_venc_profile_menu(unsigned int profile,
++					    unsigned int constraints)
++{
++	if (profile == 100)
++		return V4L2_MPEG_VIDEO_H264_PROFILE_HIGH;
++	if (profile == 77)
++		return V4L2_MPEG_VIDEO_H264_PROFILE_MAIN;
++	if (constraints & 0x40)
++		return V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE;
++	return V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE;
++}
++
+ static int sunxi_venc_s_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	struct sunxi_venc_ctx *ctx =
+@@ -42,6 +78,8 @@ static int sunxi_venc_s_ctrl(struct v4l2
+ 	switch (ctrl->id) {
+ 	case V4L2_CID_MPEG_VIDEO_BITRATE:
+ 		p->bitrate = ctrl->val;
++		/* New budget: drop the stale bit accumulator, keep the QP. */
++		sunxi_venc_h264_rc_resync(ctx);
+ 		break;
+ 	case V4L2_CID_MPEG_VIDEO_BITRATE_MODE:
+ 		p->cbr = ctrl->val == V4L2_MPEG_VIDEO_BITRATE_MODE_CBR;
+@@ -87,6 +125,10 @@ static int sunxi_venc_s_ctrl(struct v4l2
+ 	case V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE:
+ 		p->cabac = ctrl->val == V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC;
+ 		break;
++	case V4L2_CID_USER_SUNXI_VENC_FRAMERATE:
++		p->framerate = max(ctrl->val, 1);
++		sunxi_venc_h264_rc_resync(ctx);
++		break;
+ 	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
+ 		ctx->force_keyframe = true;
+ 		break;
+@@ -94,6 +136,17 @@ static int sunxi_venc_s_ctrl(struct v4l2
+ 		return -EINVAL;
+ 	}
+ 
++	/*
++	 * Keep the QP window coherent: an inverted min/max is swapped, and the
++	 * running QP is pulled back into the window so enforcement in the
++	 * encoder core can never be defeated by control ordering.
++	 */
++	if (p->qp_min > p->qp_max)
++		swap(p->qp_min, p->qp_max);
++	sunxi_venc_h264_rc_resync(ctx);
++	ctx->dev->saved_params = *p;
++	ctx->dev->params_saved = true;
++
+ 	return 0;
+ }
+ 
+@@ -107,42 +160,69 @@ int sunxi_venc_ctrls_setup(struct sunxi_
+ 	struct v4l2_ctrl *ctrl;
+ 	int ret;
+ 
+-	/* Parameter defaults — must match the control defaults registered below. */
+-	ctx->params = (struct sunxi_venc_params){
+-		.gop_size	= 30,
+-		.bitrate	= 2000000,
+-		.framerate	= 30,
+-		.cbr		= false,
+-		.qp_i		= 26,
+-		.qp_p		= 28,
+-		.qp_min		= 10,
+-		.qp_max		= 48,
+-		.profile_idc	= 66,
+-		.constraints	= 0x40,
+-		.level_idc	= 30,
+-		.cabac		= false,
+-	};
++	/* First open seeds device-wide defaults; later opens restore saved values. */
++	if (!ctx->dev->params_saved) {
++		ctx->dev->saved_params = (struct sunxi_venc_params){
++			.gop_size	= 30,
++			.bitrate	= 2000000,
++			.framerate	= 30,
++			.cbr		= false,
++			.qp_i		= 26,
++			.qp_p		= 28,
++			.qp_min		= 10,
++			.qp_max		= 48,
++			.profile_idc	= 66,
++			.constraints	= 0x40,
++			.level_idc	= 30,
++			.cabac		= false,
++		};
++		ctx->dev->params_saved = true;
++	}
++	ctx->params = ctx->dev->saved_params;
+ 
+ 	v4l2_ctrl_handler_init(hdl, 12);
+ 
++	/* 0 selects fixed-QP mode (qp_i / qp_p per frame type). */
+ 	v4l2_ctrl_new_std(hdl, &sunxi_venc_ctrl_ops,
+ 			  V4L2_CID_MPEG_VIDEO_BITRATE,
+-			  16000, 60000000, 1000, 2000000);
++			  0, 60000000, 1000, ctx->params.bitrate);
+ 	v4l2_ctrl_new_std_menu(hdl, &sunxi_venc_ctrl_ops,
+ 			       V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
+-			       V4L2_MPEG_VIDEO_BITRATE_MODE_VBR, 0,
+-			       V4L2_MPEG_VIDEO_BITRATE_MODE_VBR);
+-	v4l2_ctrl_new_std(hdl, &sunxi_venc_ctrl_ops,
+-			  V4L2_CID_MPEG_VIDEO_GOP_SIZE, 1, 300, 1, 30);
++			       V4L2_MPEG_VIDEO_BITRATE_MODE_CBR, 0,
++			       ctx->params.cbr ? V4L2_MPEG_VIDEO_BITRATE_MODE_CBR :
++						 V4L2_MPEG_VIDEO_BITRATE_MODE_VBR);
++	v4l2_ctrl_new_std(hdl, &sunxi_venc_ctrl_ops,
++			  V4L2_CID_MPEG_VIDEO_GOP_SIZE, 1, 300, 1,
++			  ctx->params.gop_size);
++
++	/* Rate-control budget denominator; changeable mid-stream. */
++	{
++		struct v4l2_ctrl_config cfg = {
++			.ops = &sunxi_venc_ctrl_ops,
++			.id = V4L2_CID_USER_SUNXI_VENC_FRAMERATE,
++			.name = "sunxi_venc_framerate",
++			.type = V4L2_CTRL_TYPE_INTEGER,
++			.min = 1,
++			.max = 240,
++			.step = 1,
++			.def = ctx->params.framerate,
++		};
++
++		v4l2_ctrl_new_custom(hdl, &cfg, NULL);
++	}
+ 
+ 	v4l2_ctrl_new_std(hdl, &sunxi_venc_ctrl_ops,
+-			  V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP, 1, 51, 1, 26);
++			  V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP, 1, 51, 1,
++			  ctx->params.qp_i);
+ 	v4l2_ctrl_new_std(hdl, &sunxi_venc_ctrl_ops,
+-			  V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP, 1, 51, 1, 28);
++			  V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP, 1, 51, 1,
++			  ctx->params.qp_p);
+ 	v4l2_ctrl_new_std(hdl, &sunxi_venc_ctrl_ops,
+-			  V4L2_CID_MPEG_VIDEO_H264_MIN_QP, 1, 51, 1, 10);
++			  V4L2_CID_MPEG_VIDEO_H264_MIN_QP, 1, 51, 1,
++			  ctx->params.qp_min);
+ 	v4l2_ctrl_new_std(hdl, &sunxi_venc_ctrl_ops,
+-			  V4L2_CID_MPEG_VIDEO_H264_MAX_QP, 1, 51, 1, 48);
++			  V4L2_CID_MPEG_VIDEO_H264_MAX_QP, 1, 51, 1,
++			  ctx->params.qp_max);
+ 
+ 	/* Profile menu: baseline / constrained-baseline / main / high
+ 	 * (skip EXTENDED — bit 3 — which the VE does not implement). */
+@@ -150,15 +230,18 @@ int sunxi_venc_ctrls_setup(struct sunxi_
+ 			       V4L2_CID_MPEG_VIDEO_H264_PROFILE,
+ 			       V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
+ 			       BIT(V4L2_MPEG_VIDEO_H264_PROFILE_EXTENDED),
+-			       V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE);
++			       sunxi_venc_profile_menu(ctx->params.profile_idc,
++						       ctx->params.constraints));
+ 	v4l2_ctrl_new_std_menu(hdl, &sunxi_venc_ctrl_ops,
+ 			       V4L2_CID_MPEG_VIDEO_H264_LEVEL,
+ 			       V4L2_MPEG_VIDEO_H264_LEVEL_4_2, 0,
+-			       V4L2_MPEG_VIDEO_H264_LEVEL_3_0);
++			       sunxi_venc_level_menu(ctx->params.level_idc));
+ 	v4l2_ctrl_new_std_menu(hdl, &sunxi_venc_ctrl_ops,
+ 			       V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE,
+ 			       V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC, 0,
+-			       V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC);
++			       ctx->params.cabac ?
++				V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC :
++				V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC);
+ 
+ 	v4l2_ctrl_new_std(hdl, &sunxi_venc_ctrl_ops,
+ 			  V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0, 0, 0, 0);
+--- a/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_h264.c
++++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_h264.c
+@@ -368,9 +368,23 @@ bool sunxi_venc_h264_frame_is_idr(struct
+ }
+ 
+ /*
++ * Rate-control accumulator headroom, in units of the per-frame bit budget.
++ *
++ * CBR holds the leaky bucket to a single frame budget, so any overshoot is
++ * repaid by the very next frame — the QP tracks the target tightly and the
++ * output stays close to the configured bitrate. VBR widens the bucket to an
++ * eight-frame burst window, letting complex frames spend ahead of budget
++ * before the QP reacts. Both modes step the QP by one per drained budget.
++ */
++#define SUNXI_VENC_RC_HEADROOM_CBR	1
++#define SUNXI_VENC_RC_HEADROOM_VBR	8
++
++/*
+  * Driver-side rate control. Pick the QP for the next frame: in fixed-QP mode
+- * (bitrate 0) use the configured I/P QP; otherwise use the feedback QP, with
+- * I frames biased lower for a cleaner GOP anchor.
++ * (bitrate 0, matching the vendor encoder's AW_FIXQP mode) use the configured
++ * I/P QP; otherwise use the feedback QP, with I frames biased lower for a
++ * cleaner GOP anchor. The result is always clamped into the configured
++ * [qp_min, qp_max] window, which the control handler keeps coherent.
+  */
+ static unsigned int venc_rc_pick_qp(struct sunxi_venc_ctx *ctx, bool is_idr)
+ {
+@@ -398,7 +412,7 @@ static void venc_rc_update(struct sunxi_
+ 			   unsigned int coded_bytes)
+ {
+ 	struct sunxi_venc_params *p = &ctx->params;
+-	int target;
++	int headroom, target;
+ 
+ 	if (p->bitrate == 0)
+ 		return;
+@@ -418,8 +432,27 @@ static void venc_rc_update(struct sunxi_
+ 		ctx->rc_buf += target;
+ 	}
+ 
+-	/* Clamp the accumulator so a saturated QP cannot let it run away. */
+-	ctx->rc_buf = clamp(ctx->rc_buf, -4 * target, 4 * target);
++	/*
++	 * Clamp the accumulator so a saturated QP cannot let it run away.
++	 * The headroom is the CBR/VBR distinction: CBR repays overshoot
++	 * within one frame, VBR tolerates an eight-frame burst.
++	 */
++	headroom = p->cbr ? SUNXI_VENC_RC_HEADROOM_CBR :
++			    SUNXI_VENC_RC_HEADROOM_VBR;
++	ctx->rc_buf = clamp(ctx->rc_buf, -headroom * target,
++			    headroom * target);
++}
++
++/*
++ * Re-arm the rate control after a mid-stream parameter change (bitrate or
++ * framerate). The bit accumulator is meaningless against a new budget, so
++ * it is drained; the running QP is kept but pulled back into the (possibly
++ * newly narrowed) QP window.
++ */
++void sunxi_venc_h264_rc_resync(struct sunxi_venc_ctx *ctx)
++{
++	ctx->rc_buf = 0;
++	ctx->rc_qp = clamp(ctx->rc_qp, ctx->params.qp_min, ctx->params.qp_max);
+ }
+ 
+ /*
+--- /dev/null
++++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_jpeg.c
+@@ -0,0 +1,1110 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Allwinner sunxi JPEG/MJPEG hardware encoder driver.
++ *
++ * Sibling V4L2 M2M encoder for the JPEG encode engine of the Allwinner
++ * T527 (sun55iw6) Video Engine. Raw YUV frames in the OUTPUT queue, a
++ * complete JPEG (or MJPEG) file/bitstream out the CAPTURE queue.
++ *
++ * Programming model (reverse-engineered from the vendor libvencoder
++ * jpegenc/jpeglib objects and ve_plat_sun55iw6; see README.md):
++ *
++ *  - The JPEG engine lives in the VE block at offset 0xa00 (vendor group
++ *    id 10, "ENC/JPEG"), sharing the block with the ENCPP input
++ *    pre-processor whose IRQ status/ctrl regs are at +0x10/+0x08.
++ *  - The hardware encodes only the entropy-coded scan. The JPEG markers
++ *    (SOI/APP0/DQT/SOF0/DHT/SOS/EOI) and the quant/Huffman tables are
++ *    assembled in software into the capture buffer; the HW appends the
++ *    scan at the programmed bitstream offset.
++ *  - Completion arrives on the shared VE IRQ line; cedrus_irq() hands it
++ *    to us via cedrus_jpeg_inflight / sunxi_venc_done (see cedrus_hw.c).
++ */
++
++#include <linux/clk.h>
++#include <linux/completion.h>
++#include <linux/dma-mapping.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/pm_runtime.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-event.h>
++#include <media/v4l2-ioctl.h>
++#include <media/v4l2-mem2mem.h>
++#include <media/videobuf2-dma-contig.h>
++#include <media/videobuf2-v4l2.h>
++
++#include "sunxi_venc.h"
++#include "sunxi_venc_regs.h"
++
++/* Shared VE IRQ hand-off, owned by cedrus_hw.c. */
++extern atomic_t cedrus_enc_inflight;
++extern atomic_t cedrus_jpeg_inflight;
++extern struct completion sunxi_venc_done;
++extern u32 sunxi_venc_last_status;
++
++/* Shared VE engine semaphore (cedrus_hw.c). */
++extern struct semaphore sunxi_ve_sem;
++
++#define SUNXI_VENC_JPEG_NAME		"sunxi-venc-jpeg"
++#define SUNXI_VENC_JPEG_WAIT_TIMEOUT_MS	300
++
++/* JPEG marker bytes used by the software header assembler. */
++#define M_SOI	0xd8
++#define M_EOI	0xd9
++#define M_SOF0	0xc0
++#define M_DQT	0xdb
++#define M_DHT	0xc4
++#define M_APP0	0xe0
++#define M_SOS	0xda
++
++/* Private controls. */
++#define SUNXI_VENC_CID_JPEG_BASE	(V4L2_CID_USER_BASE + 0x1240)
++#define SUNXI_VENC_CID_JPEG_QUALITY	(SUNXI_VENC_CID_JPEG_BASE + 0)
++#define SUNXI_VENC_CID_JPEG_MJPEG	(SUNXI_VENC_CID_JPEG_BASE + 1)
++
++/*
++ * JPEG engine block registers (offset from VE base; block base 0xa00).
++ * Evidence and confidence in README.md "Register map".
++ */
++#define VE_JPEG_INT_CTRL		0xa08	/* bit0: done-interrupt enable */
++#define VE_JPEG_INT_STA		0xa10	/* bit0: encode done (w1c) */
++#define VE_JPEG_TRIGGER		0xa18	/* write VE_JPEG_TRIGGER_START */
++#define VE_JPEG_TRIGGER_START		0x1008
++#define VE_JPEG_VLE_ADDR		0xa80	/* bitstream write address */
++#define VE_JPEG_VLE_END		0xa84	/* bitstream end address */
++#define VE_JPEG_VLE_OFFSET		0xa88	/* start offset, bits */
++#define VE_JPEG_VLE_MAX		0xa8c	/* buffer size, bits */
++#define VE_JPEG_VLE_LENGTH		0xa90	/* bits written (read-only, GUESS) */
++
++/* ENCPP input-descriptor registers (shared with the H264 ISP path). */
++#define VE_JPEG_INPUT_STRIDE		VE_ISP_INPUT_STRIDE
++#define VE_JPEG_INPUT_SIZE		VE_ISP_INPUT_SIZE
++#define VE_JPEG_CTRL			VE_ISP_CTRL
++#define VE_JPEG_INPUT_LUMA		VE_ISP_INPUT_LUMA
++#define VE_JPEG_INPUT_CHROMA		VE_ISP_INPUT_CHROMA
++#define VE_JPEG_INPUT_CHROMA2		VE_ISP_INPUT_CHROMA2
++
++struct sunxi_venc_jpeg_params {
++	unsigned int	quality;	/* 1..100 */
++	bool		mjpeg;		/* true = MJPEG (no JFIF APP0) */
++};
++
++struct sunxi_venc_jpeg_ctx {
++	struct v4l2_fh			fh;
++	struct sunxi_venc_dev		*dev;
++
++	struct v4l2_pix_format		src_fmt;	/* raw YUV (OUTPUT) */
++	struct v4l2_pix_format		dst_fmt;	/* JPEG/MJPEG (CAPTURE) */
++
++	struct v4l2_ctrl_handler	hdl;
++	struct sunxi_venc_jpeg_params	params;
++};
++
++/* ---- software JPEG marker assembly (Annex K baseline) ------------------- */
++
++static const u8 jpeg_std_luma_dc[16] = {
++	0x00, 0x01, 0x05, 0x01, 0x03, 0x03, 0x02, 0x04,
++	0x03, 0x05, 0x05, 0x04, 0x04, 0x00, 0x00, 0x01,
++};
++static const u8 jpeg_std_luma_dc_val[12] = {
++	0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
++	0x08, 0x09, 0x0a, 0x0b,
++};
++static const u8 jpeg_std_luma_ac[16] = {
++	0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03,
++	0x05, 0x05, 0x04, 0x04, 0x00, 0x00, 0x01, 0x7d,
++};
++static const u8 jpeg_std_luma_ac_val[162] = {
++	0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12,
++	0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
++	0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08,
++	0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0,
++	0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16,
++	0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28,
++	0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
++	0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
++	0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59,
++	0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
++	0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79,
++	0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
++	0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98,
++	0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
++	0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6,
++	0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5,
++	0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4,
++	0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
++	0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea,
++	0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
++	0xf9, 0xfa,
++};
++static const u8 jpeg_std_chroma_dc[16] = {
++	0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
++	0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++};
++static const u8 jpeg_std_chroma_dc_val[12] = {
++	0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
++	0x08, 0x09, 0x0a, 0x0b,
++};
++static const u8 jpeg_std_chroma_ac[16] = {
++	0x00, 0x02, 0x01, 0x02, 0x04, 0x04, 0x03, 0x04,
++	0x07, 0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77,
++};
++static const u8 jpeg_std_chroma_ac_val[162] = {
++	0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21,
++	0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
++	0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91,
++	0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0,
++	0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34,
++	0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26,
++	0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38,
++	0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
++	0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
++	0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
++	0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
++	0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
++	0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96,
++	0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5,
++	0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4,
++	0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3,
++	0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2,
++	0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda,
++	0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9,
++	0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
++	0xf9, 0xfa,
++};
++
++/* Annex K default quantization tables, zig-zag order. */
++static const u8 jpeg_std_luma_qtbl[64] = {
++	16, 11, 12, 14, 12, 10, 16, 14,
++	13, 14, 18, 17, 16, 19, 24, 40,
++	26, 24, 22, 22, 24, 49, 35, 37,
++	19, 23, 27, 38, 32, 41, 50, 69,
++	56, 64, 55, 64, 52, 64, 64, 69,
++	68, 59, 67, 87, 69, 55, 86, 92,
++	91, 90, 90, 90, 90, 90, 90, 90,
++	92, 94, 94, 82, 78, 74, 65, 62,
++};
++static const u8 jpeg_std_chroma_qtbl[64] = {
++	17, 18, 24, 47, 53, 54, 69, 81,
++	81, 92, 95, 98, 103, 104, 103, 62,
++	77, 81, 86, 103, 129, 122, 113, 106,
++	104, 90, 94, 90, 99, 107, 120, 128,
++	117, 110, 111, 121, 115, 121, 118, 112,
++	111, 113, 115, 127, 132, 129, 119, 116,
++	113, 114, 118, 123, 125, 120, 114, 111,
++	113, 116, 120, 121, 124, 117, 113, 113,
++};
++
++static void jpeg_scale_qtbl(const u8 *src, u8 *dst, unsigned int quality)
++{
++	unsigned int scale;
++	int i, val;
++
++	if (quality < 50)
++		scale = 5000 / quality;
++	else
++		scale = 200 - quality * 2;
++
++	for (i = 0; i < 64; i++) {
++		val = (src[i] * (int)scale + 50) / 100;
++		dst[i] = clamp(val, 1, 255);
++	}
++}
++
++static void jpeg_put_be16(u8 *p, u16 v)
++{
++	p[0] = v >> 8;
++	p[1] = v;
++}
++
++static void jpeg_put_marker(u8 *p, u8 marker)
++{
++	p[0] = 0xff;
++	p[1] = marker;
++}
++
++/*
++ * Build a baseline JPEG header into @buf. Returns the header length; the
++ * hardware appends the entropy-coded scan at that offset and the driver
++ * appends EOI afterwards.
++ */
++static unsigned int jpeg_build_header(u8 *buf, unsigned int width,
++				      unsigned int height, u8 sampling_h,
++				      u8 sampling_v, bool mjpeg,
++				      unsigned int quality)
++{
++	u8 lq[64], cq[64];
++	u8 *p = buf;
++
++	jpeg_scale_qtbl(jpeg_std_luma_qtbl, lq, quality);
++	jpeg_scale_qtbl(jpeg_std_chroma_qtbl, cq, quality);
++
++	/* SOI */
++	jpeg_put_marker(p, M_SOI);
++	p += 2;
++
++	/* APP0 JFIF — still images only; MJPEG streams carry no APP0. */
++	if (!mjpeg) {
++		jpeg_put_marker(p, M_APP0);
++		p += 2;
++		jpeg_put_be16(p, 16);
++		p += 2;
++		memcpy(p, "JFIF\0", 5);
++		p += 5;
++		p[0] = 1;	/* version 1.1 */
++		p[1] = 1;
++		p[2] = 0;	/* units: aspect ratio only */
++		jpeg_put_be16(p + 3, 1);	/* X density */
++		jpeg_put_be16(p + 5, 1);	/* Y density */
++		p[7] = 0;	/* no thumbnail */
++		p[8] = 0;
++		p += 9;
++	}
++
++	/* DQT, luma table 0 */
++	jpeg_put_marker(p, M_DQT);
++	p += 2;
++	jpeg_put_be16(p, 67);
++	p += 2;
++	*p++ = 0;
++	memcpy(p, lq, 64);
++	p += 64;
++
++	/* DQT, chroma table 1 */
++	jpeg_put_marker(p, M_DQT);
++	p += 2;
++	jpeg_put_be16(p, 67);
++	p += 2;
++	*p++ = 1;
++	memcpy(p, cq, 64);
++	p += 64;
++
++	/* SOF0 baseline, 3 components */
++	jpeg_put_marker(p, M_SOF0);
++	p += 2;
++	jpeg_put_be16(p, 17);
++	p += 2;
++	*p++ = 8;
++	jpeg_put_be16(p, height);
++	p += 2;
++	jpeg_put_be16(p, width);
++	p += 2;
++	*p++ = 3;
++	*p++ = 1;			/* Y:  id 1 */
++	*p++ = (sampling_h << 4) | sampling_v;
++	*p++ = 0;
++	*p++ = 2;			/* Cb: id 2 */
++	*p++ = 1;
++	*p++ = 1;
++	*p++ = 3;			/* Cr: id 3 */
++	*p++ = 1;
++	*p++ = 1;
++
++	/* DHT luma DC (0x00) + AC (0x10) */
++	jpeg_put_marker(p, M_DHT);
++	p += 2;
++	jpeg_put_be16(p, 2 * 16 + 1 + 12);
++	p += 2;
++	*p++ = 0x00;
++	memcpy(p, jpeg_std_luma_dc, 16);
++	p += 16;
++	memcpy(p, jpeg_std_luma_dc_val, 12);
++	p += 12;
++	*p++ = 0x10;
++	memcpy(p, jpeg_std_luma_ac, 16);
++	p += 16;
++	memcpy(p, jpeg_std_luma_ac_val, 162);
++	p += 162;
++
++	/* DHT chroma DC (0x01) + AC (0x11) */
++	jpeg_put_marker(p, M_DHT);
++	p += 2;
++	jpeg_put_be16(p, 2 * 16 + 1 + 12);
++	p += 2;
++	*p++ = 0x01;
++	memcpy(p, jpeg_std_chroma_dc, 16);
++	p += 16;
++	memcpy(p, jpeg_std_chroma_dc_val, 12);
++	p += 12;
++	*p++ = 0x11;
++	memcpy(p, jpeg_std_chroma_ac, 16);
++	p += 16;
++	memcpy(p, jpeg_std_chroma_ac_val, 162);
++	p += 162;
++
++	/* SOS: components 1,2,3; Ss=0 Se=63; successive approx off */
++	jpeg_put_marker(p, M_SOS);
++	p += 2;
++	jpeg_put_be16(p, 12);
++	p += 2;
++	*p++ = 3;
++	*p++ = 1;
++	*p++ = 0x00;
++	*p++ = 2;
++	*p++ = 0x11;
++	*p++ = 3;
++	*p++ = 0x11;
++	*p++ = 0;
++	*p++ = 63;
++	*p++ = 0;
++
++	return p - buf;
++}
++
++/* Chroma sampling factors per input pixel format. */
++static bool jpeg_fmt_sampling(u32 fourcc, u8 *h, u8 *v)
++{
++	switch (fourcc) {
++	case V4L2_PIX_FMT_NV12:
++	case V4L2_PIX_FMT_YUV420:
++		*h = 2;
++		*v = 2;
++		return true;
++	case V4L2_PIX_FMT_YUV422M:
++		*h = 2;
++		*v = 1;
++		return true;
++	case V4L2_PIX_FMT_YUV444:
++		*h = 1;
++		*v = 1;
++		return true;
++	default:
++		return false;
++	}
++}
++
++/* ---- encode ------------------------------------------------------------- */
++
++static int sunxi_venc_jpeg_encode(struct sunxi_venc_jpeg_ctx *ctx,
++				  struct vb2_buffer *src, struct vb2_buffer *dst)
++{
++	struct sunxi_venc_dev *dev = ctx->dev;
++	dma_addr_t in_luma, in_chroma, out;
++	unsigned int hdr_len, scan_bits, total;
++	u8 sampling_h, sampling_v;
++	u32 status;
++
++	if (!jpeg_fmt_sampling(ctx->src_fmt.pixelformat, &sampling_h,
++			       &sampling_v))
++		return -EINVAL;
++
++	in_luma = vb2_dma_contig_plane_dma_addr(src, 0);
++	in_chroma = in_luma + ctx->src_fmt.bytesperline * ctx->src_fmt.height;
++	out = vb2_dma_contig_plane_dma_addr(dst, 0);
++
++	/* Software marker header at the head of the capture buffer. */
++	hdr_len = jpeg_build_header(vb2_plane_vaddr(dst, 0),
++				    ctx->src_fmt.width, ctx->src_fmt.height,
++				    sampling_h, sampling_v, ctx->params.mjpeg,
++				    ctx->params.quality);
++
++	/*
++	 * ENCPP input descriptor. Same block/registers the H264 path uses
++	 * for its ISP front-end; geometry is in pixels here (the JPEG
++	 * engine is not MB-granular). TODO(hardware): confirm the
++	 * InputSize packing and the non-420 format select in FuncCtrl.
++	 */
++	writel(ctx->src_fmt.bytesperline << 16, dev->base + VE_JPEG_INPUT_STRIDE);
++	writel((ctx->src_fmt.width << 16) | ctx->src_fmt.height,
++	       dev->base + VE_JPEG_INPUT_SIZE);
++	writel(0, dev->base + VE_JPEG_CTRL);
++	writel(in_luma, dev->base + VE_JPEG_INPUT_LUMA);
++	writel(in_chroma, dev->base + VE_JPEG_INPUT_CHROMA);
++	writel(in_chroma + ctx->src_fmt.bytesperline * ctx->src_fmt.height /
++	       (sampling_v == 2 ? 4 : 2),
++	       dev->base + VE_JPEG_INPUT_CHROMA2);
++
++	/* Bitstream window: scan is appended after the software header. */
++	writel(0, dev->base + VE_JPEG_VLE_OFFSET);
++	writel(out + hdr_len, dev->base + VE_JPEG_VLE_ADDR);
++	writel(out + ctx->dst_fmt.sizeimage - 1, dev->base + VE_JPEG_VLE_END);
++	writel((ctx->dst_fmt.sizeimage - hdr_len) * 8,
++	       dev->base + VE_JPEG_VLE_MAX);
++
++	/* Done-interrupt enable, clear any stale status (w1c). */
++	writel(readl(dev->base + VE_JPEG_INT_CTRL) | 0x1,
++	       dev->base + VE_JPEG_INT_CTRL);
++	writel(readl(dev->base + VE_JPEG_INT_STA), dev->base + VE_JPEG_INT_STA);
++
++	/* Arm the shared-IRQ hand-off BEFORE the trigger. */
++	reinit_completion(&sunxi_venc_done);
++	atomic_set(&cedrus_jpeg_inflight, 1);
++
++	writel(VE_JPEG_TRIGGER_START, dev->base + VE_JPEG_TRIGGER);
++
++	if (!wait_for_completion_timeout(&sunxi_venc_done,
++					 msecs_to_jiffies(SUNXI_VENC_JPEG_WAIT_TIMEOUT_MS))) {
++		atomic_set(&cedrus_jpeg_inflight, 0);
++		writel(~0u, dev->base + VE_JPEG_INT_STA);
++		dev_err(dev->dev, "jpeg encode timeout, INT_STA=0x%08x\n",
++			readl(dev->base + VE_JPEG_INT_STA));
++		return -ETIMEDOUT;
++	}
++
++	status = sunxi_venc_last_status;
++	if (!(status & 0x1)) {
++		dev_err(dev->dev, "jpeg spurious wake, INT_STA=0x%08x\n",
++			status);
++		return -EIO;
++	}
++
++	/*
++	 * TODO(hardware): VE_JPEG_VLE_LENGTH (0xa90) is inferred from the
++	 * AVC block's VLE_LENGTH layout; unverified. Fall back to a full
++	 * buffer only if the readback is implausible.
++	 */
++	scan_bits = readl(dev->base + VE_JPEG_VLE_LENGTH);
++	if (scan_bits == 0 || scan_bits > (ctx->dst_fmt.sizeimage - hdr_len) * 8)
++		scan_bits = (ctx->dst_fmt.sizeimage - hdr_len) * 8;
++
++	total = hdr_len + DIV_ROUND_UP(scan_bits, 8) + 2;
++
++	/* EOI appended in software. */
++	((u8 *)vb2_plane_vaddr(dst, 0))[total - 2] = 0xff;
++	((u8 *)vb2_plane_vaddr(dst, 0))[total - 1] = M_EOI;
++
++	return total;
++}
++
++/* ---- M2M ---------------------------------------------------------------- */
++
++static void sunxi_venc_jpeg_device_run(void *priv)
++{
++	struct sunxi_venc_jpeg_ctx *ctx = priv;
++	struct vb2_v4l2_buffer *src, *dst;
++	int bytes;
++
++	src = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
++	dst = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
++
++	if (!src || !dst) {
++		if (src)
++			v4l2_m2m_buf_done(src, VB2_BUF_STATE_ERROR);
++		if (dst)
++			v4l2_m2m_buf_done(dst, VB2_BUF_STATE_ERROR);
++		v4l2_m2m_job_finish(ctx->dev->jpeg_m2m_dev, ctx->fh.m2m_ctx);
++		return;
++	}
++
++	v4l2_m2m_buf_copy_metadata(src, dst, false);
++
++	down(&sunxi_ve_sem);
++	bytes = sunxi_venc_jpeg_encode(ctx, &src->vb2_buf, &dst->vb2_buf);
++	up(&sunxi_ve_sem);
++
++	if (bytes < 0) {
++		vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
++		v4l2_m2m_buf_done(src, VB2_BUF_STATE_ERROR);
++		v4l2_m2m_buf_done(dst, VB2_BUF_STATE_ERROR);
++	} else {
++		vb2_set_plane_payload(&dst->vb2_buf, 0, bytes);
++		dst->flags |= V4L2_BUF_FLAG_KEYFRAME;
++		v4l2_m2m_buf_done(src, VB2_BUF_STATE_DONE);
++		v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
++	}
++
++	v4l2_m2m_job_finish(ctx->dev->jpeg_m2m_dev, ctx->fh.m2m_ctx);
++}
++
++static const struct v4l2_m2m_ops sunxi_venc_jpeg_m2m_ops = {
++	.device_run	= sunxi_venc_jpeg_device_run,
++};
++
++/* ---- formats / controls / ioctl ----------------------------------------- */
++
++static const struct sunxi_venc_fmt sunxi_venc_jpeg_formats[] = {
++	{ .pixelformat = V4L2_PIX_FMT_NV12,   .directions = SUNXI_VENC_FMT_OUTPUT },
++	{ .pixelformat = V4L2_PIX_FMT_YUV420, .directions = SUNXI_VENC_FMT_OUTPUT },
++	{ .pixelformat = V4L2_PIX_FMT_YUV422M, .directions = SUNXI_VENC_FMT_OUTPUT },
++	{ .pixelformat = V4L2_PIX_FMT_YUV444, .directions = SUNXI_VENC_FMT_OUTPUT },
++	{ .pixelformat = V4L2_PIX_FMT_JPEG,   .directions = SUNXI_VENC_FMT_CAPTURE },
++	{ .pixelformat = V4L2_PIX_FMT_MJPEG,  .directions = SUNXI_VENC_FMT_CAPTURE },
++};
++
++#define SUNXI_VENC_JPEG_FORMATS_COUNT	ARRAY_SIZE(sunxi_venc_jpeg_formats)
++
++static inline struct sunxi_venc_jpeg_ctx *
++sunxi_venc_jpeg_file2ctx(struct file *file)
++{
++	return container_of(file->private_data, struct sunxi_venc_jpeg_ctx, fh);
++}
++
++static const struct sunxi_venc_fmt *
++sunxi_venc_jpeg_find_format(u32 pixelformat, u32 directions)
++{
++	unsigned int i;
++
++	for (i = 0; i < SUNXI_VENC_JPEG_FORMATS_COUNT; i++) {
++		const struct sunxi_venc_fmt *fmt = &sunxi_venc_jpeg_formats[i];
++
++		if ((fmt->directions & directions) &&
++		    fmt->pixelformat == pixelformat)
++			return fmt;
++	}
++
++	return NULL;
++}
++
++static void sunxi_venc_jpeg_prepare_format(struct v4l2_pix_format *pix_fmt)
++{
++	unsigned int width = pix_fmt->width;
++	unsigned int height = pix_fmt->height;
++	unsigned int bytesperline;
++
++	pix_fmt->field = V4L2_FIELD_NONE;
++
++	width = clamp(width, SUNXI_VENC_MIN_WIDTH, SUNXI_VENC_MAX_WIDTH);
++	height = clamp(height, SUNXI_VENC_MIN_HEIGHT, SUNXI_VENC_MAX_HEIGHT);
++
++	switch (pix_fmt->pixelformat) {
++	case V4L2_PIX_FMT_JPEG:
++	case V4L2_PIX_FMT_MJPEG:
++		bytesperline = 0;
++		pix_fmt->sizeimage = max_t(u32, SZ_256K, width * height * 2);
++		break;
++
++	case V4L2_PIX_FMT_NV12:
++		bytesperline = ALIGN(width, 16);
++		height = ALIGN(height, 16);
++		pix_fmt->sizeimage = bytesperline * height * 3 / 2;
++		break;
++
++	case V4L2_PIX_FMT_YUV420:
++		bytesperline = ALIGN(width, 16);
++		height = ALIGN(height, 16);
++		pix_fmt->sizeimage = bytesperline * height * 3 / 2;
++		break;
++
++	case V4L2_PIX_FMT_YUV422M:
++		bytesperline = ALIGN(width, 16);
++		height = ALIGN(height, 2);
++		pix_fmt->sizeimage = bytesperline * height * 2;
++		break;
++
++	case V4L2_PIX_FMT_YUV444:
++	default:
++		bytesperline = ALIGN(width, 16);
++		height = ALIGN(height, 2);
++		pix_fmt->sizeimage = bytesperline * height * 3;
++		break;
++	}
++
++	pix_fmt->width = width;
++	pix_fmt->height = height;
++	pix_fmt->bytesperline = bytesperline;
++}
++
++static int sunxi_venc_jpeg_querycap(struct file *file, void *priv,
++				    struct v4l2_capability *cap)
++{
++	strscpy(cap->driver, SUNXI_VENC_JPEG_NAME, sizeof(cap->driver));
++	strscpy(cap->card, SUNXI_VENC_JPEG_NAME, sizeof(cap->card));
++	snprintf(cap->bus_info, sizeof(cap->bus_info),
++		 "platform:%s", SUNXI_VENC_JPEG_NAME);
++
++	return 0;
++}
++
++static int sunxi_venc_jpeg_enum_fmt(struct v4l2_fmtdesc *f, u32 direction)
++{
++	unsigned int i, index = 0;
++
++	for (i = 0; i < SUNXI_VENC_JPEG_FORMATS_COUNT; i++) {
++		const struct sunxi_venc_fmt *fmt = &sunxi_venc_jpeg_formats[i];
++
++		if (!(fmt->directions & direction))
++			continue;
++
++		if (index == f->index) {
++			f->pixelformat = fmt->pixelformat;
++			return 0;
++		}
++
++		index++;
++	}
++
++	return -EINVAL;
++}
++
++static int sunxi_venc_jpeg_enum_fmt_out(struct file *file, void *priv,
++					 struct v4l2_fmtdesc *f)
++{
++	return sunxi_venc_jpeg_enum_fmt(f, SUNXI_VENC_FMT_OUTPUT);
++}
++
++static int sunxi_venc_jpeg_enum_fmt_cap(struct file *file, void *priv,
++					 struct v4l2_fmtdesc *f)
++{
++	return sunxi_venc_jpeg_enum_fmt(f, SUNXI_VENC_FMT_CAPTURE);
++}
++
++static int sunxi_venc_jpeg_try_fmt(struct file *file, void *priv,
++				   struct v4l2_format *f, u32 direction)
++{
++	const struct sunxi_venc_fmt *fmt;
++
++	fmt = sunxi_venc_jpeg_find_format(f->fmt.pix.pixelformat, direction);
++	if (!fmt)
++		fmt = sunxi_venc_jpeg_find_format(
++			direction == SUNXI_VENC_FMT_OUTPUT ?
++			V4L2_PIX_FMT_NV12 : V4L2_PIX_FMT_JPEG, direction);
++
++	f->fmt.pix.pixelformat = fmt->pixelformat;
++	sunxi_venc_jpeg_prepare_format(&f->fmt.pix);
++
++	return 0;
++}
++
++static int sunxi_venc_jpeg_fmt_out(struct file *file, void *priv,
++				   struct v4l2_format *f)
++{
++	return sunxi_venc_jpeg_try_fmt(file, priv, f, SUNXI_VENC_FMT_OUTPUT);
++}
++
++static int sunxi_venc_jpeg_fmt_cap(struct file *file, void *priv,
++				   struct v4l2_format *f)
++{
++	return sunxi_venc_jpeg_try_fmt(file, priv, f, SUNXI_VENC_FMT_CAPTURE);
++}
++
++static int sunxi_venc_jpeg_g_fmt_vid_out(struct file *file, void *priv,
++					 struct v4l2_format *f)
++{
++	f->fmt.pix = sunxi_venc_jpeg_file2ctx(file)->src_fmt;
++
++	return 0;
++}
++
++static int sunxi_venc_jpeg_g_fmt_vid_cap(struct file *file, void *priv,
++					 struct v4l2_format *f)
++{
++	f->fmt.pix = sunxi_venc_jpeg_file2ctx(file)->dst_fmt;
++
++	return 0;
++}
++
++static int sunxi_venc_jpeg_s_fmt_vid_out(struct file *file, void *priv,
++					 struct v4l2_format *f)
++{
++	struct sunxi_venc_jpeg_ctx *ctx = sunxi_venc_jpeg_file2ctx(file);
++	struct vb2_queue *vq;
++	int ret;
++
++	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
++	if (vb2_is_busy(vq))
++		return -EBUSY;
++
++	ret = sunxi_venc_jpeg_fmt_out(file, priv, f);
++	if (ret)
++		return ret;
++
++	ctx->src_fmt = f->fmt.pix;
++
++	return 0;
++}
++
++static int sunxi_venc_jpeg_s_fmt_vid_cap(struct file *file, void *priv,
++					 struct v4l2_format *f)
++{
++	struct sunxi_venc_jpeg_ctx *ctx = sunxi_venc_jpeg_file2ctx(file);
++	struct vb2_queue *vq;
++	int ret;
++
++	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
++	if (vb2_is_busy(vq))
++		return -EBUSY;
++
++	ret = sunxi_venc_jpeg_fmt_cap(file, priv, f);
++	if (ret)
++		return ret;
++
++	ctx->dst_fmt = f->fmt.pix;
++
++	return 0;
++}
++
++static int sunxi_venc_jpeg_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct sunxi_venc_jpeg_ctx *ctx =
++		container_of(ctrl->handler, struct sunxi_venc_jpeg_ctx, hdl);
++
++	switch (ctrl->id) {
++	case SUNXI_VENC_CID_JPEG_QUALITY:
++		ctx->params.quality = ctrl->val;
++		break;
++	case SUNXI_VENC_CID_JPEG_MJPEG:
++		ctx->params.mjpeg = !!ctrl->val;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static const struct v4l2_ctrl_ops sunxi_venc_jpeg_ctrl_ops = {
++	.s_ctrl			= sunxi_venc_jpeg_s_ctrl,
++};
++
++static int sunxi_venc_jpeg_ctrls_setup(struct sunxi_venc_jpeg_ctx *ctx)
++{
++	struct v4l2_ctrl_handler *hdl = &ctx->hdl;
++	struct v4l2_ctrl *ctrl;
++	int ret;
++
++	v4l2_ctrl_handler_init(hdl, 4);
++
++	{
++		struct v4l2_ctrl_config cfg = {
++			.ops = &sunxi_venc_jpeg_ctrl_ops,
++			.id = SUNXI_VENC_CID_JPEG_QUALITY,
++			.name = "jpeg_quality",
++			.type = V4L2_CTRL_TYPE_INTEGER,
++			.min = 1,
++			.max = 100,
++			.step = 1,
++			.def = 75,
++		};
++
++		v4l2_ctrl_new_custom(hdl, &cfg, NULL);
++	}
++	{
++		struct v4l2_ctrl_config cfg = {
++			.ops = &sunxi_venc_jpeg_ctrl_ops,
++			.id = SUNXI_VENC_CID_JPEG_MJPEG,
++			.name = "jpeg_mjpeg",
++			.type = V4L2_CTRL_TYPE_INTEGER,
++			.min = 0,
++			.max = 1,
++			.step = 1,
++			.def = 0,
++		};
++
++		v4l2_ctrl_new_custom(hdl, &cfg, NULL);
++	}
++
++	ctrl = v4l2_ctrl_new_std(hdl, &sunxi_venc_jpeg_ctrl_ops,
++				 V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 1, 1, 1, 1);
++	if (ctrl)
++		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	if (hdl->error) {
++		ret = hdl->error;
++		v4l2_ctrl_handler_free(hdl);
++		return ret;
++	}
++
++	ctx->fh.ctrl_handler = hdl;
++	ctx->params.quality = 75;
++
++	return 0;
++}
++
++static int sunxi_venc_jpeg_queue_setup(struct vb2_queue *vq,
++				       unsigned int *nbuffers,
++				       unsigned int *nplanes,
++				       unsigned int sizes[],
++				       struct device *alloc_devs[])
++{
++	struct sunxi_venc_jpeg_ctx *ctx = vb2_get_drv_priv(vq);
++	struct v4l2_pix_format *pix_fmt;
++
++	if (V4L2_TYPE_IS_OUTPUT(vq->type))
++		pix_fmt = &ctx->src_fmt;
++	else
++		pix_fmt = &ctx->dst_fmt;
++
++	if (*nplanes) {
++		if (sizes[0] < pix_fmt->sizeimage)
++			return -EINVAL;
++	} else {
++		sizes[0] = pix_fmt->sizeimage;
++		*nplanes = 1;
++	}
++
++	return 0;
++}
++
++static int sunxi_venc_jpeg_buf_prepare(struct vb2_buffer *vb)
++{
++	struct vb2_queue *vq = vb->vb2_queue;
++	struct sunxi_venc_jpeg_ctx *ctx = vb2_get_drv_priv(vq);
++	struct v4l2_pix_format *pix_fmt;
++
++	if (V4L2_TYPE_IS_OUTPUT(vq->type))
++		pix_fmt = &ctx->src_fmt;
++	else
++		pix_fmt = &ctx->dst_fmt;
++
++	if (vb2_plane_size(vb, 0) < pix_fmt->sizeimage)
++		return -EINVAL;
++
++	if (V4L2_TYPE_IS_OUTPUT(vq->type))
++		vb2_set_plane_payload(vb, 0, pix_fmt->sizeimage);
++
++	return 0;
++}
++
++static int sunxi_venc_jpeg_buf_out_validate(struct vb2_buffer *vb)
++{
++	to_vb2_v4l2_buffer(vb)->field = V4L2_FIELD_NONE;
++	return 0;
++}
++
++static void sunxi_venc_jpeg_buf_queue(struct vb2_buffer *vb)
++{
++	struct sunxi_venc_jpeg_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++
++	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(vb));
++}
++
++static void sunxi_venc_jpeg_queue_cleanup(struct vb2_queue *vq, u32 state)
++{
++	struct sunxi_venc_jpeg_ctx *ctx = vb2_get_drv_priv(vq);
++	struct vb2_v4l2_buffer *vbuf;
++
++	for (;;) {
++		if (V4L2_TYPE_IS_OUTPUT(vq->type))
++			vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
++		else
++			vbuf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
++
++		if (!vbuf)
++			return;
++
++		v4l2_m2m_buf_done(vbuf, state);
++	}
++}
++
++static int sunxi_venc_jpeg_start_streaming(struct vb2_queue *vq,
++					   unsigned int count)
++{
++	struct sunxi_venc_jpeg_ctx *ctx = vb2_get_drv_priv(vq);
++	struct sunxi_venc_dev *dev = ctx->dev;
++	int ret;
++
++	if (!V4L2_TYPE_IS_OUTPUT(vq->type))
++		return 0;
++
++	ret = pm_runtime_resume_and_get(dev->dev);
++	if (ret < 0) {
++		sunxi_venc_jpeg_queue_cleanup(vq, VB2_BUF_STATE_QUEUED);
++		return ret;
++	}
++
++	return 0;
++}
++
++static void sunxi_venc_jpeg_stop_streaming(struct vb2_queue *vq)
++{
++	struct sunxi_venc_jpeg_ctx *ctx = vb2_get_drv_priv(vq);
++	struct sunxi_venc_dev *dev = ctx->dev;
++
++	if (V4L2_TYPE_IS_OUTPUT(vq->type))
++		pm_runtime_put(dev->dev);
++
++	sunxi_venc_jpeg_queue_cleanup(vq, VB2_BUF_STATE_ERROR);
++}
++
++static const struct vb2_ops sunxi_venc_jpeg_qops = {
++	.queue_setup		= sunxi_venc_jpeg_queue_setup,
++	.buf_prepare		= sunxi_venc_jpeg_buf_prepare,
++	.buf_queue		= sunxi_venc_jpeg_buf_queue,
++	.buf_out_validate	= sunxi_venc_jpeg_buf_out_validate,
++	.start_streaming	= sunxi_venc_jpeg_start_streaming,
++	.stop_streaming		= sunxi_venc_jpeg_stop_streaming,
++};
++
++static int sunxi_venc_jpeg_queue_init(void *priv, struct vb2_queue *src_vq,
++				      struct vb2_queue *dst_vq)
++{
++	struct sunxi_venc_jpeg_ctx *ctx = priv;
++	int ret;
++
++	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
++	src_vq->io_modes = VB2_MMAP | VB2_DMABUF | VB2_USERPTR;
++	src_vq->drv_priv = ctx;
++	src_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
++	src_vq->ops = &sunxi_venc_jpeg_qops;
++	src_vq->mem_ops = &vb2_dma_contig_memops;
++	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	src_vq->lock = &ctx->dev->dev_mutex;
++	src_vq->dev = ctx->dev->dev;
++
++	ret = vb2_queue_init(src_vq);
++	if (ret)
++		return ret;
++
++	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	dst_vq->io_modes = VB2_MMAP | VB2_DMABUF | VB2_USERPTR;
++	dst_vq->drv_priv = ctx;
++	dst_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
++	dst_vq->ops = &sunxi_venc_jpeg_qops;
++	dst_vq->mem_ops = &vb2_dma_contig_memops;
++	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	dst_vq->lock = &ctx->dev->dev_mutex;
++	dst_vq->dev = ctx->dev->dev;
++
++	return vb2_queue_init(dst_vq);
++}
++
++static const struct v4l2_ioctl_ops sunxi_venc_jpeg_ioctl_ops = {
++	.vidioc_querycap		= sunxi_venc_jpeg_querycap,
++	.vidioc_enum_fmt_vid_cap	= sunxi_venc_jpeg_enum_fmt_cap,
++	.vidioc_g_fmt_vid_cap		= sunxi_venc_jpeg_g_fmt_vid_cap,
++	.vidioc_try_fmt_vid_cap		= sunxi_venc_jpeg_fmt_cap,
++	.vidioc_s_fmt_vid_cap		= sunxi_venc_jpeg_s_fmt_vid_cap,
++	.vidioc_enum_fmt_vid_out	= sunxi_venc_jpeg_enum_fmt_out,
++	.vidioc_g_fmt_vid_out		= sunxi_venc_jpeg_g_fmt_vid_out,
++	.vidioc_try_fmt_vid_out		= sunxi_venc_jpeg_fmt_out,
++	.vidioc_s_fmt_vid_out		= sunxi_venc_jpeg_s_fmt_vid_out,
++	.vidioc_reqbufs			= v4l2_m2m_ioctl_reqbufs,
++	.vidioc_querybuf		= v4l2_m2m_ioctl_querybuf,
++	.vidioc_qbuf			= v4l2_m2m_ioctl_qbuf,
++	.vidioc_dqbuf			= v4l2_m2m_ioctl_dqbuf,
++	.vidioc_prepare_buf		= v4l2_m2m_ioctl_prepare_buf,
++	.vidioc_create_bufs		= v4l2_m2m_ioctl_create_bufs,
++	.vidioc_expbuf			= v4l2_m2m_ioctl_expbuf,
++	.vidioc_streamon			= v4l2_m2m_ioctl_streamon,
++	.vidioc_streamoff		= v4l2_m2m_ioctl_streamoff,
++};
++
++/* ---- file ops ----------------------------------------------------------- */
++
++static int sunxi_venc_jpeg_open(struct file *file)
++{
++	struct sunxi_venc_dev *dev = video_drvdata(file);
++	struct sunxi_venc_jpeg_ctx *ctx;
++	int ret;
++
++	if (mutex_lock_interruptible(&dev->dev_mutex))
++		return -ERESTARTSYS;
++
++	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++	if (!ctx) {
++		ret = -ENOMEM;
++		goto err_unlock;
++	}
++
++	v4l2_fh_init(&ctx->fh, video_devdata(file));
++	file->private_data = &ctx->fh;
++	ctx->dev = dev;
++
++	ret = sunxi_venc_jpeg_ctrls_setup(ctx);
++	if (ret)
++		goto err_free;
++
++	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(dev->jpeg_m2m_dev, ctx,
++					    &sunxi_venc_jpeg_queue_init);
++	if (IS_ERR(ctx->fh.m2m_ctx)) {
++		ret = PTR_ERR(ctx->fh.m2m_ctx);
++		goto err_ctrls;
++	}
++
++	ctx->src_fmt.pixelformat = V4L2_PIX_FMT_NV12;
++	ctx->src_fmt.width = 1920;
++	ctx->src_fmt.height = 1080;
++	sunxi_venc_jpeg_prepare_format(&ctx->src_fmt);
++
++	ctx->dst_fmt.pixelformat = V4L2_PIX_FMT_JPEG;
++	ctx->dst_fmt.width = ctx->src_fmt.width;
++	ctx->dst_fmt.height = ctx->src_fmt.height;
++	sunxi_venc_jpeg_prepare_format(&ctx->dst_fmt);
++
++	v4l2_fh_add(&ctx->fh, file);
++
++	mutex_unlock(&dev->dev_mutex);
++
++	return 0;
++
++err_ctrls:
++	v4l2_ctrl_handler_free(&ctx->hdl);
++err_free:
++	kfree(ctx);
++err_unlock:
++	mutex_unlock(&dev->dev_mutex);
++
++	return ret;
++}
++
++static int sunxi_venc_jpeg_release(struct file *file)
++{
++	struct sunxi_venc_dev *dev = video_drvdata(file);
++	struct sunxi_venc_jpeg_ctx *ctx = container_of(file->private_data,
++						       struct sunxi_venc_jpeg_ctx,
++						       fh);
++
++	mutex_lock(&dev->dev_mutex);
++
++	v4l2_fh_del(&ctx->fh, file);
++	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
++	v4l2_ctrl_handler_free(&ctx->hdl);
++	v4l2_fh_exit(&ctx->fh);
++	kfree(ctx);
++
++	mutex_unlock(&dev->dev_mutex);
++
++	return 0;
++}
++
++static const struct v4l2_file_operations sunxi_venc_jpeg_fops = {
++	.owner		= THIS_MODULE,
++	.open		= sunxi_venc_jpeg_open,
++	.release	= sunxi_venc_jpeg_release,
++	.poll		= v4l2_m2m_fop_poll,
++	.unlocked_ioctl	= video_ioctl2,
++	.mmap		= v4l2_m2m_fop_mmap,
++};
++
++/* ---- device registration ------------------------------------------------ */
++
++int sunxi_venc_jpeg_hw_init(struct sunxi_venc_dev *dev)
++{
++	struct video_device *vfd = &dev->jpeg_vfd;
++	int ret;
++
++	strscpy(vfd->name, SUNXI_VENC_JPEG_NAME, sizeof(vfd->name));
++	vfd->vfl_dir = VFL_DIR_M2M;
++	vfd->fops = &sunxi_venc_jpeg_fops;
++	vfd->ioctl_ops = &sunxi_venc_jpeg_ioctl_ops;
++	vfd->minor = -1;
++	vfd->release = video_device_release_empty;
++	vfd->device_caps = V4L2_CAP_VIDEO_M2M | V4L2_CAP_STREAMING;
++	vfd->lock = &dev->dev_mutex;
++	vfd->v4l2_dev = &dev->v4l2_dev;
++	video_set_drvdata(vfd, dev);
++
++	dev->jpeg_m2m_dev = v4l2_m2m_init(&sunxi_venc_jpeg_m2m_ops);
++	if (IS_ERR(dev->jpeg_m2m_dev))
++		return PTR_ERR(dev->jpeg_m2m_dev);
++
++	ret = video_register_device(vfd, VFL_TYPE_VIDEO, 0);
++	if (ret) {
++		v4l2_err(&dev->v4l2_dev, "Failed to register jpeg device\n");
++		goto err_m2m;
++	}
++
++	v4l2_info(&dev->v4l2_dev, "JPEG device registered as /dev/video%d\n",
++		  vfd->num);
++
++	return 0;
++
++err_m2m:
++	v4l2_m2m_release(dev->jpeg_m2m_dev);
++	dev->jpeg_m2m_dev = NULL;
++
++	return ret;
++}
++
++void sunxi_venc_jpeg_hw_exit(struct sunxi_venc_dev *dev)
++{
++	if (dev->jpeg_m2m_dev) {
++		video_unregister_device(&dev->jpeg_vfd);
++		v4l2_m2m_release(dev->jpeg_m2m_dev);
++		dev->jpeg_m2m_dev = NULL;
++	}
++}
+\ No newline at end of file
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
+@@ -65,6 +65,15 @@ EXPORT_SYMBOL_GPL(cedrus_dec_inflight);
+ atomic_t cedrus_enc_inflight = ATOMIC_INIT(0);
+ EXPORT_SYMBOL_GPL(cedrus_enc_inflight);
+ 
++/*
++ * JPEG-encode side of the shared VE IRQ line. The JPEG engine lives in
++ * the 0xa00 block and asserts via its own INT_STA bit (0xa10 bit0);
++ * sunxi-venc's jpeg device pre-arms this flag and waits on
++ * sunxi_venc_done like the AVC path.
++ */
++atomic_t cedrus_jpeg_inflight = ATOMIC_INIT(0);
++EXPORT_SYMBOL_GPL(cedrus_jpeg_inflight);
++
+ DECLARE_COMPLETION(sunxi_venc_done);
+ EXPORT_SYMBOL_GPL(sunxi_venc_done);
+ 
+@@ -225,6 +234,21 @@ static irqreturn_t cedrus_irq(int irq, v
+ 	enum cedrus_irq_status status;
+ 
+ 	/*
++	 * JPEG encode hand-off: sunxi-venc's jpeg device arms
++	 * cedrus_jpeg_inflight before triggering; the JPEG engine's done
++	 * bit (0xa10 bit0) arrives on this shared line. Capture + w1c it
++	 * and complete before the AVC path below looks at anything.
++	 */
++	if (atomic_xchg(&cedrus_jpeg_inflight, 0)) {
++		u32 jpeg_status = cedrus_read(dev, VE_JPEG_INT_STA);
++
++		cedrus_write(dev, VE_JPEG_INT_STA, jpeg_status);
++		sunxi_venc_last_status = jpeg_status;
++		complete(&sunxi_venc_done);
++		return IRQ_HANDLED;
++	}
++
++	/*
+ 	 * Read + w1c-ack any latched AVC_STATUS bits up front. The AVC
+ 	 * engine asserts the shared VE IRQ line whenever it finishes an
+ 	 * encode; cedrus does not otherwise care about those bits.
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_regs.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_regs.h
+@@ -699,6 +699,9 @@
+ #define VE_AVC_CTRL			0xb14
+ #define VE_AVC_TRIGGER			0xb18
+ #define VE_AVC_STATUS			0xb1c
++
++/* JPEG encode block (shares the 0xa00 ENCPP block): done interrupt. */
++#define VE_JPEG_INT_STA			0xa10
+ #define VE_AVC_BASIC_BITS		0xb20
+ #define VE_AVC_UNK_BUF			0xb60
+ #define VE_AVC_VLE_ADDR			0xb80
