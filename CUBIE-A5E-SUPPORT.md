@@ -39,7 +39,7 @@ OpenWrt fork for the Radxa Cubie A5E (Allwinner A523/A527, sun55i, 4×Cortex-A53
 - **G2D:** vendor 2D blitter/rotator driver (`/dev/g2d`) as out-of-tree package.
 - **NPU:** Allwinner `aw_nna_vip` driver (`vipcore.ko`) as out-of-tree package + NPU OPP table.
 - **Camera:** VIN/CSI/ISP/scaler vendor stack (`sunxi-vin.ko`) with sensor drivers, out-of-tree package.
-- **Video:** mainline Cedrus stateless decoder for A523/T527 (H264, HEVC 8-bit/Main10, MPEG2, VP8) and `sunxi-venc` H264 V4L2 M2M encoder, sharing VE clocks/power/IRQ through a semaphore; hardware-validated 4K H264/HEVC decode, 4K H264 encode, 1080p encode, hardware roundtrip and concurrent decode+encode.
+- **Video:** mainline Cedrus stateless decoder for A523/T527 (H264, HEVC 8-bit/Main10, MPEG2, VP8; JPEG decode framework in patch 987) and `sunxi-venc` H264 V4L2 M2M encoder (CBR/VBR/FIXEDQP RC, persistent controls; JPEG/MJPEG sibling framework in patch 986), sharing VE clocks/power/IRQ through a semaphore; hardware-validated 4K H264/HEVC decode, 4K H264 encode, 1080p encode, hardware roundtrip and concurrent decode+encode. A523 DE3.5 UI plane VSU8 scaling is wired in patch 988. VP9 and JPEG hardware-register validation remain open.
 - **Display:** DSI host/combo-D-PHY support present; no panel configured.
 - **HDMI:** A523 HDMI pipeline working on hardware — TCON-TV0 (TV0 routing from DE port 1, BSP register programming), DE35 mixer in direct-AHB mode, DW-HDMI, and Innosilicon PHY (A523 PLL table + revision-dependent LDO-current/electrical configuration). Verified with a forced 1920×1080 DRM modeset; boot-time EDID-less/automatic modeset is still being finalized.
 
@@ -58,19 +58,19 @@ run on the Cubie A5E board with this image (GStreamer `v4l2sl*dec` or FFmpeg
 | VP8 decode | Yes | `cedrus` | 320×240 | `v4l2slvp8dec` rc=0 |
 | MPEG-2 decode MP@HL | Yes | `cedrus` | 320×240 | `v4l2slmpeg2dec` rc=0 |
 | MPEG-1/4 ASP, H.263, AVS/AVS+ decode | Yes | None | — | Not implemented |
-| VP9 decode P0/P2, L6.1, 4K@60 | Yes | None | — | No mainline cedrus driver and no local register map; software fallback only |
-| JPEG decode | Yes | None | — | No driver/register map in local trees |
+| VP9 decode P0/P2, L6.1, 4K@60 | Yes | None | — | Cedar VE internal block at 0x01c0e000, but no register map in local trees; google-ve 0x01c0d000 block is dead on T527 (no clocks/DT) — not implemented; software fallback only |
+| JPEG decode | Yes | `cedrus` (patch 987) | Format enumeration only | DECJPEG block 0x0e00; internal offsets unverified; first QBUF failed, hardware validation pending |
 | AV1 decode/encode | **No** | None | — | Not present in A523 manual or product page (no AV1 in hardware); software only |
-| H.264 encode BP/MP/HP, ≤4096×4096, 4K@25 | Yes | `sunxi-venc` | 320×240, 720p, 1080p, 4K (5 frames) | MPEG-TS/Annex-B; FFmpeg `h264_v4l2m2m` lacks extradata for MKV/MP4. 4K output decoded cleanly on host |
-| HEVC encode | **No** (manual lists only H.264 + JPEG encode) | None | — | Not implemented |
-| JPEG/MJPEG encode, baseline, 4K@15 | Yes | None | — | YUV420/422/444 in hardware; no register source or driver |
-| Scaling / rotation / post-processing | In Display Engine, not VE | None in VE | — | VE chapter lists no scaler; DE has scalers/SmartColor/DI, separate pipeline work |
-| Rate control | CBR/VBR/FIXEDQP/QVBR/AVBR + ROI≤8 | CBR/VBR + QP range, driver leaky-bucket | Encode bitrates tested | QVBR/AVBR/FIXEDQP/ROI/OSD need register spec; not wired |
+| H.264 encode BP/MP/HP, ≤4096×4096, 4K@25 | Yes | `sunxi-venc` | 320×240, 720p, 1080p, 4K (5 frames, default buffers) | MPEG-TS/Annex-B; FFmpeg `h264_v4l2m2m` lacks extradata for MKV/MP4. 4K requires CMA raised to 512 MiB (patch 986 config) |
+| HEVC encode | **No** (manual lists only H.264 + JPEG encode) | None | — | Definitive hardware/archive audit in `/tmp/basalt-5`; not implemented |
+| JPEG/MJPEG encode, baseline, 4K@15 | Yes | `sunxi-venc` JPEG sibling (patch 986) | Node/formats/controls enumerate; first encode attempt timed out (`INT_STA=0`) | ENCPP/JPEG block 0xa00; trigger/bitstream/input-packing registers unverified; validation pending |
+| Scaling / rotation / post-processing | In Display Engine, not VE | DE3.5 UI VSU8 plane scaler (patch 988) | Driver builds/boots; hardware plane-scale test pending; GStreamer software scale pass | VE 0xF00 block has no usable register map; DE VSU8 offsets/tables BSP-derived |
+| Rate control | CBR/VBR/FIXEDQP/QVBR/AVBR + ROI≤8 | CBR/VBR/FIXEDQP + QP window + dynamic framerate, persistent controls | Bitrate scaling, CBR mode set/get, fixed-QP 0 path, control round-trip tested | QVBR/AVBR/ROI/OSD need register map; not wired |
 | Concurrent decode+encode | Shared VE | `sunxi-venc`/cedrus hooks | Yes (3 iterations) | No encode timeouts or IRQ storms |
 
 ## Implementation layout
 
-- Kernel patches: `target/linux/sunxi/patches-6.18/` (base bring-up + parity ranges `935–943`, `950–973`; HDMI bring-up fixes in `974`; mainline VE support in `975–985`).
+- Kernel patches: `target/linux/sunxi/patches-6.18/` (base bring-up + parity ranges `935–943`, `950–973`; HDMI bring-up fixes in `974`; mainline VE support in `975–985`; encoder RC/JPEG, JPEG decoder and DE scaling drivers in `986–988`).
 - OpenWrt kmods: `target/linux/sunxi/modules.mk`, `target/linux/sunxi/image/cortexa53.mk`.
 - Out-of-tree kernel packages: `package/kernel/aic8800/` and `package/kernel/sunxi-{npu,g2d,vin}/` — kept separate so kernel rebases remain clean. The legacy vendor `sunxi-ve` package remains in the tree but is not selected in the Cubie A5E image.
 - Config fragments: `target/linux/sunxi/config-6.18`, `target/linux/sunxi/cortexa53/config-6.18`.
@@ -81,7 +81,7 @@ run on the Cubie A5E board with this image (GStreamer `v4l2sl*dec` or FFmpeg
 - **DSI panel:** controller/PHY ready; panel-specific DT/init not provided.
 - **DDR devfreq:** depends on SCP/SMC `/dram` firmware support; driver no-ops safely when absent.
 - **NPU/VIN/G2D:** kernel drivers present; full use requires Allwinner userspace/libnpu stacks and (for camera) a connected sensor.
-- **Video Engine missing codecs:** VP9/JPEG decode and JPEG/MJPEG encode are present in the hardware but have no mainline driver or public register map; AV1 and HEVC encode are not in the A523 hardware. See the Video Engine support matrix above.
+- **Video Engine missing/partial codecs:** VP9 has no register map; JPEG decode/encode and DE plane scaling drivers are present in patches `986–988` but hardware register validation is incomplete (JPEG encode first attempt timed out; JPEG decode first QBUF failed; scaling not yet exercised on a display). AV1 and HEVC encode are not in the A523 hardware. ROI/QVBR/AVBR rate control remains unprogrammed. See the Video Engine support matrix above.
 
 ## Status
 
