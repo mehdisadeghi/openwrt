@@ -315,3 +315,17 @@ define KernelPackage/sound-sun50i-dmic/description
 endef
 
 $(eval $(call KernelPackage,sound-sun50i-dmic))
+
+define KernelPackage/crypto-sun55i-ce
+  TITLE:=Allwinner A523/T527 Crypto Engine
+  KCONFIG:=CONFIG_CRYPTO_DEV_SUN55I_CE
+  FILES:=$(LINUX_DIR)/drivers/crypto/allwinner/sun8i-ce/sun55i-ce.ko
+  AUTOLOAD:=$(call AutoLoad,55,sun55i-ce,1)
+  DEPENDS:=@TARGET_sunxi +kmod-crypto-hash
+endef
+
+define KernelPackage/crypto-sun55i-ce/description
+  Allwinner A523 crypto engine (hash + sym cipher) support
+endef
+
+$(eval $(call KernelPackage,crypto-sun55i-ce))
