@@ -9,7 +9,7 @@ include $(INCLUDE_DIR)/image.mk
 FAT32_BLOCK_SIZE=1024
 FAT32_BLOCKS=$(shell echo $$(($(CONFIG_SUNXI_SD_BOOT_PARTSIZE)*1024*1024/$(FAT32_BLOCK_SIZE))))
 
-DEVICE_VARS := SUNXI_DTS SUNXI_DTS_DIR
+DEVICE_VARS := SUNXI_DTS SUNXI_DTS_DIR SUNXI_EXTRA_DTS
 
 define Build/sunxi-sdcard
 	rm -f $@.boot
@@ -17,6 +17,7 @@ define Build/sunxi-sdcard
 
 	mcopy -i $@.boot $(STAGING_DIR_IMAGE)/$(DEVICE_NAME)-boot.scr ::boot.scr
 	mcopy -i $@.boot $(IMAGE_KERNEL) ::uImage
+	$(foreach dts,$(SUNXI_EXTRA_DTS),mcopy -i $@.boot $(DTS_DIR)/$(dts).dtb ::$(notdir $(dts)).dtb;)
 	./gen_sunxi_sdcard_img.sh $@ \
 		$@.boot \
 		$(IMAGE_ROOTFS) \
@@ -34,6 +35,7 @@ define Device/Default
   IMAGES := sdcard.img.gz
   IMAGE/sdcard.img.gz := sunxi-sdcard | append-metadata | libdeflate-gzip
   SUNXI_DTS_DIR := allwinner/
+  SUNXI_EXTRA_DTS :=
   SUNXI_DTS = $$(SUNXI_DTS_DIR)$$(SOC)-$(lastword $(subst _, ,$(1)))
 endef
 
