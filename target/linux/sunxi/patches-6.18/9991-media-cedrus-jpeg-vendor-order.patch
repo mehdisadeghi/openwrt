@@ -1,0 +1,96 @@
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_jpeg.c
+@@ -290,6 +290,17 @@ static int cedrus_jpeg_setup(struct cedr
+ 		return -EINVAL;
+ 	if (!w || !h) return -EINVAL;
+ 
++	/*
++	 * Vendor ordering (libVE setTopRegistersJpeg runs at decoder init,
++	 * before libawmjpeg InitJpegHw/JpegHwDec touch DECJPEG): the TOP
++	 * module-select word (bit 5) is set BEFORE any DECJPEG register is
++	 * programmed. Program the block only after it is selected, in case
++	 * the DECJPEG register file sits behind the module-select gate.
++	 */
++	reg = cedrus_read(dev, VE_TOP_CTRL);
++	cedrus_write(dev, VE_TOP_CTRL,
++		     (reg & ~BIT(22)) | BIT(21) | VE_TOP_SEL_JPEG);
++
+ 	/* setTopRegistersJpeg clears TOP+0x1c bits 8/10 before use. */
+ 	reg = cedrus_read(dev, VE_TOP_CLR);
+ 	cedrus_write(dev, VE_TOP_CLR, reg & ~((1U << 8) | (1U << 10)));
+@@ -322,18 +333,17 @@ static int cedrus_jpeg_setup(struct cedr
+ 	cedrus_write(dev, VE_JPEG_OUT_LUMA, lower_32_bits(out_y));
+ 	cedrus_write(dev, VE_JPEG_OUT_CHROMA, lower_32_bits(out_c));
+ 	cedrus_write(dev, VE_JPEG_OUT_FLAGS, 0);
+-	/* VLD_ADDR: keep bits 4..31 of the PA, mirror bits 28..31 into 0..3,
+-	 * flag 0x7. [V-lib] */
+-	reg = VE_JPEG_VLD_FLAGS |
+-	      (lower_32_bits(bs) & 0xfffffff0) |
+-	      (lower_32_bits(bs) >> 28);
+-	cedrus_write(dev, VE_JPEG_VLD_ADDR, reg);
+-	cedrus_write(dev, VE_JPEG_VLD_OFFSET, off * 8);
+-	cedrus_write(dev, VE_JPEG_VLD_LEN, slen * 8);
++	/* VLD_ADDR/OFFSET/LEN are written by the vendor only after
++	 * INT_CTRL bits 7/8 are set (JpegHwDec 0x6bd4 -> 0x6fc4/0x6fe8/
++	 * 0x7038); stash the values and program them in trigger(). */
++	ctx->jpeg_vld_pa = bs;
++	ctx->jpeg_vld_off = off;
++	ctx->jpeg_vld_len = slen;
+ 	/* VLD_END: PA of the last bitstream byte. [V-lib] */
+ 	cedrus_write(dev, VE_JPEG_VLD_END, lower_32_bits(bs + len - 1));
+-	cedrus_write(dev, VE_JPEG_INT_STATUS, 0xf);
+-	cedrus_write(dev, VE_JPEG_INT_CTRL, VE_JPEG_INT_MASK);
++	/* Vendor clears INT_STATUS by OR-ing 0xf (helper 0x57dc). */
++	reg = cedrus_read(dev, VE_JPEG_INT_STATUS);
++	cedrus_write(dev, VE_JPEG_INT_STATUS, reg | 0xf);
+ 	ctx->jpeg_chroma_fmt = fmt;
+ 	return 0;
+ }
+@@ -348,12 +358,24 @@ static void cedrus_jpeg_trigger(struct c
+ 	/* 0x14 = decode control bits 7/8 plus irq enables. [V-lib] */
+ 	cedrus_write(dev, VE_JPEG_INT_CTRL,
+ 		     VE_JPEG_CTRL_BITS | VE_JPEG_INT_MASK);
++	/* VLD window after INT_CTRL bits 7/8, as in JpegHwDec. [V-lib] */
++	cedrus_write(dev, VE_JPEG_VLD_OFFSET, ctx->jpeg_vld_off * 8);
++	cedrus_write(dev, VE_JPEG_VLD_LEN, ctx->jpeg_vld_len * 8);
++	/* VLD_ADDR: keep bits 4..31 of the PA, mirror bits 28..31 into
++	 * 0..3, flag 0x7. [V-lib 0x7014..0x7048] */
++	reg = VE_JPEG_VLD_FLAGS |
++	      (lower_32_bits(ctx->jpeg_vld_pa) & 0xfffffff0) |
++	      (lower_32_bits(ctx->jpeg_vld_pa) >> 28);
++	cedrus_write(dev, VE_JPEG_VLD_ADDR, reg);
+ 	/* Vendor writes byte3 (chroma format | 3) during init, then
+ 	 * byte0 = 0x0e to kick the VLD. Do it as two ordered writes so the
+ 	 * trigger is not latched before the format byte is visible. */
+ 	reg = (VE_JPEG_TRIGGER_JPEG | (ctx->jpeg_chroma_fmt << 3)) << 24;
+ 	cedrus_write(dev, VE_JPEG_TRIGGER, reg);
+ 	cedrus_write(dev, VE_JPEG_TRIGGER, reg | VE_JPEG_TRIGGER_VLD);
++	/* Vendor clears INT_STATUS after the kick (helper 0x57dc). */
++	reg = cedrus_read(dev, VE_JPEG_INT_STATUS);
++	cedrus_write(dev, VE_JPEG_INT_STATUS, reg | 0xf);
+ }
+ 
+ static enum cedrus_irq_status
+@@ -365,7 +387,9 @@ cedrus_jpeg_irq_status(struct cedrus_ctx
+ 
+ static void cedrus_jpeg_irq_clear(struct cedrus_ctx *ctx)
+ {
+-	cedrus_write(ctx->dev, VE_JPEG_INT_STATUS, 0xf);
++	u32 reg = cedrus_read(ctx->dev, VE_JPEG_INT_STATUS);
++
++	cedrus_write(ctx->dev, VE_JPEG_INT_STATUS, reg | 0xf);
+ }
+ 
+ static void cedrus_jpeg_irq_disable(struct cedrus_ctx *ctx)
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.h
+@@ -137,6 +137,9 @@ struct cedrus_ctx {
+ 	struct cedrus_dec_ops		*current_codec;
+ 	unsigned int			bit_depth;
+ 	unsigned int			jpeg_chroma_fmt;
++	dma_addr_t			jpeg_vld_pa;
++	u32				jpeg_vld_off;
++	u32				jpeg_vld_len;
+ 
+ 	struct v4l2_ctrl_handler	hdl;
+ 	struct v4l2_ctrl		**ctrls;

@@ -1,0 +1,54 @@
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+@@ -807,3 +807,51 @@ clk_ddr: clock_ddr {
+ &scaler00 {
+ 	status = "okay";
+ };
++
++/* On-chip analog audio codec, digital microphone and SPDIF output.
++ * The kmods (kmod-sound-sun55i-a523-codec, kmod-sound-sun50i-dmic,
++ * kmod-sound-soc-sunxi-spdif) are already in the Cubie A5E image; these
++ * nodes were left disabled in the board device tree.
++ */
++&codec {
++	status = "okay";
++};
++
++&dmic {
++	status = "okay";
++};
++
++/* Deinterlace engine and G2D blitter (kmod-video-sun8i-di,
++ * kmod-sunxi-g2d are already in the image).
++ */
++&di {
++	status = "okay";
++};
++
++&g2d {
++	status = "okay";
++};
++
++&spdif {
++	pinctrl-names = "default";
++	pinctrl-0 = <&spdif_out_pb_pin>;
++	status = "okay";
++};
++
++/ {
++	codec_sound: sound-codec {
++		compatible = "simple-audio-card";
++		simple-audio-card,name = "Cubie A5E Codec";
++
++		/* The A523 codec is a self-contained DMA-engine DAI, so it
++		 * serves as both the CPU-side and the codec-side of the card.
++		 */
++		simple-audio-card,cpu {
++			sound-dai = <&codec>;
++		};
++
++		simple-audio-card,codec {
++			sound-dai = <&codec>;
++		};
++	};
++};

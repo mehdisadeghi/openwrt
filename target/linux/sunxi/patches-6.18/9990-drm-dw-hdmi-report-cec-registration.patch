@@ -1,0 +1,45 @@
+drm: dw-hdmi: report and handle CEC registration outcome on sun55i
+
+The dw-hdmi core registers the dw-hdmi-cec platform device only when
+plat_data->disable_cec is clear and the HDMI_CONFIG0_CEC strap bit is
+set (dw-hdmi.c, dw_hdmi_probe()).  On the Radxa Cubie A5E (Allwinner
+A523/A527, sun55i) the sun8i-dw-hdmi bridge never sets disable_cec and
+the DT already provides the "cec" clock, so the only runtime gate is
+the CONFIG0 strap bit; a failed platform_device_register_full() was
+previously swallowed silently.
+
+Add a dev_warn() when the CEC device registration fails and a dev_info()
+when CEC is skipped because CONFIG0_CEC is not set, so the reason is
+visible in dmesg, and log successful CEC adapter registration in
+dw-hdmi-cec.c.
+
+No DT change is required: arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi
+already lists the "cec" clock for the hdmi node, and sun8i_hdmi_phy.c
+already selects HW control of the CEC pins (SUN8I_HDMI_PHY_CEC_REG = 0)
+during PHY power-on.
+
+--- a/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
++++ b/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
+@@ -3578,6 +3578,11 @@ struct dw_hdmi *dw_hdmi_probe(struct pla
+ 		pdevinfo.dma_mask = 0;
+ 
+ 		hdmi->cec = platform_device_register_full(&pdevinfo);
++		if (IS_ERR(hdmi->cec))
++			dev_warn(dev, "Failed to register CEC device: %pe\n",
++				 hdmi->cec);
++	} else if (!plat_data->disable_cec) {
++		dev_info(dev, "CEC not available: CONFIG0_CEC not set\n");
+ 	}
+ 
+ 	drm_bridge_add(&hdmi->bridge);
+--- a/drivers/gpu/drm/bridge/synopsys/dw-hdmi-cec.c
++++ b/drivers/gpu/drm/bridge/synopsys/dw-hdmi-cec.c
+@@ -295,6 +295,8 @@ static int dw_hdmi_cec_probe(struct plat
+ 		return ret;
+ 	}
+ 
++	dev_info(&pdev->dev, "registered CEC adapter\n");
++
+ 	/*
+ 	 * CEC documentation says we must not call cec_delete_adapter
+ 	 * after a successful call to cec_register_adapter().
