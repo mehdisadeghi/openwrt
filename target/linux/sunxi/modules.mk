@@ -357,3 +357,31 @@ define KernelPackage/typec-axp717/description
 endef
 
 $(eval $(call KernelPackage,typec-axp717))
+
+define KernelPackage/devfreq-sunxi-dmcfreq
+  TITLE:=Allwinner A523 DDR devfreq
+  KCONFIG:=CONFIG_DEVFREQ_SUNXI_DMCFREQ
+  FILES:=$(LINUX_DIR)/drivers/devfreq/sunxi-dmcfreq.ko
+  AUTOLOAD:=$(call AutoLoad,55,sunxi-dmcfreq,1)
+  DEPENDS:=@TARGET_sunxi
+endef
+
+define KernelPackage/devfreq-sunxi-dmcfreq/description
+  Allwinner A523 (sun55iw3) DDR devfreq driver
+endef
+
+$(eval $(call KernelPackage,devfreq-sunxi-dmcfreq))
+
+define KernelPackage/clk-sun55i-ddr
+  TITLE:=Allwinner sun55i DDR Clock Provider
+  KCONFIG:=CONFIG_SUN55I_DDR_CCU
+  FILES:=$(LINUX_DIR)/drivers/clk/sunxi-ng/ccu-sun55i-ddr.ko
+  AUTOLOAD:=$(call AutoLoad,45,ccu-sun55i-ddr,1)
+  DEPENDS:=@TARGET_sunxi
+endef
+
+define KernelPackage/clk-sun55i-ddr/description
+  Allwinner sun55i (A523) DDR clock provider (allwinner,clock_ddr)
+endef
+
+$(eval $(call KernelPackage,clk-sun55i-ddr))
