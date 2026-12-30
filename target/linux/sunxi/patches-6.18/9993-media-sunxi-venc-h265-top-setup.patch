@@ -1,6 +1,6 @@
---- a/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_h265.c
-+++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_h265.c
-@@ -274,6 +274,43 @@ static void h265_write_idr_slice_header(
+--- a/sunxi_venc_h265.c	2026-12-20 23:54:08.713142018 +0100
++++ b/sunxi_venc_h265.c	2026-12-20 23:54:26.739395093 +0100
+@@ -274,6 +274,43 @@
  	h265_put_se(bw, 0);		/* slice_alpha_c0_offset_div2 */
  }
  
@@ -44,7 +44,7 @@
  /* ---- scratch buffers (same geometry as the AVC path) --------------------- */
  
  static int venc_buf_alloc(struct sunxi_venc_ctx *ctx, struct sunxi_venc_buf *b,
-@@ -386,6 +423,8 @@ int sunxi_venc_h265_encode(struct sunxi_
+@@ -386,6 +423,8 @@
  	if (!ctx->buffers_ready)
  		return -EINVAL;
  
@@ -53,7 +53,7 @@
  	ctx->force_keyframe = false;
  	qp = clamp(ctx->params.qp_i, SUNXI_VENC_H265_QP_LO,
  		   SUNXI_VENC_H265_QP_HI);
-@@ -440,6 +479,29 @@ int sunxi_venc_h265_encode(struct sunxi_
+@@ -440,6 +479,29 @@
  	venc_write(dev, VE_H265_BUF1, ctx->enc_scratch.dma >> 8);
  	venc_write(dev, VE_H265_BUF2, ctx->enc_extra.dma >> 8);
  
@@ -83,8 +83,8 @@
  	/* Arm completion BEFORE trigger so cedrus_irq cannot miss it. */
  	reinit_completion(&sunxi_venc_done);
  	atomic_set(&cedrus_enc_inflight, 1);
---- a/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_regs.h
-+++ b/drivers/staging/media/sunxi/sunxi-venc/sunxi_venc_regs.h
+--- a/sunxi_venc_regs.h	2026-12-20 23:54:30.759816474 +0100
++++ b/sunxi_venc_regs.h	2026-12-20 23:54:19.349312313 +0100
 @@ -122,6 +122,39 @@
  #define VE_H265_BUF2			0xbfc	/* >>8 buffer (H265StartSlice 0xbc04) */
  
