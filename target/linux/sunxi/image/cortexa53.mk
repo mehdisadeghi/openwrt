@@ -125,8 +125,9 @@ define Device/radxa_cubie-a5e
   $(Device/sun55i-a527)
   DEVICE_VENDOR := Radxa
   DEVICE_MODEL := Cubie A5E
-  DEVICE_PACKAGES := kmod-nvme \
+  DEVICE_PACKAGES := kmod-nvme kmod-usb-dwc3 kmod-usb3 kmod-usb-hid \
 	kmod-iio-sun20i-gpadc kmod-hwmon-core
+  SUNXI_EXTRA_DTS := allwinner/sun55i-a527-cubie-a5e-usb3
   SUPPORTED_DEVICES += cubie-a5e
 endef
 TARGET_DEVICES += radxa_cubie-a5e
@@ -134,6 +135,7 @@ TARGET_DEVICES += radxa_cubie-a5e
 define Device/radxa_cubie-a5e-1gb
   $(Device/radxa_cubie-a5e)
   DEVICE_VARIANT := 1GB
+  SUNXI_EXTRA_DTS := allwinner/sun55i-a527-cubie-a5e-1gb-usb3
   SUPPORTED_DEVICES := radxa,cubie-a5e-1gb
 endef
 TARGET_DEVICES += radxa_cubie-a5e-1gb
