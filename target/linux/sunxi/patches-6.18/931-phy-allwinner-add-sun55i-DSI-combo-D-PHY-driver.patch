@@ -1,0 +1,13 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Midgy BALON <midgy971@gmail.com>
+Date: Sat, 20 Jun 2026 23:43:04 +0000
+Subject: [PATCH] phy: allwinner: add sun55i DSI combo D-PHY driver
+
+Add the sun55i DSI/LVDS combo D-PHY driver. The A523 combo PHY provides
+the MIPI-DSI high-speed lane clock and the LVDS/RGB outputs.
+
+Signed-off-by: Midgy BALON <midgy971@gmail.com>
+---
+ drivers/phy/allwinner/phy-sun55i-dsi-combo.c | 466 +++++++++++++++++++
+ 1 file changed, 466 insertions(+)
+

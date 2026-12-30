@@ -1,0 +1,12 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Midgy BALON <midgy971@gmail.com>
+Date: Sat, 20 Jun 2026 23:43:06 +0000
+Subject: [PATCH] dt-bindings: phy: add sun55i-a523-dsi-combo-phy
+
+Document the Allwinner sun55i DSI/LVDS combo D-PHY binding.
+
+Signed-off-by: Midgy BALON <midgy971@gmail.com>
+---
+ .../devicetree/bindings/phy/allwinner,sun55i-a523-dsi-combo-phy.yaml | 61 +++++++++++
+ 1 file changed, 61 insertions(+)
+
