@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/sound/soc/sunxi/sun55i-a523-codec.c
-@@ -0,0 +1,799 @@
+@@ -0,0 +1,809 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Allwinner A523/A527 (sun55i-a523) on-chip analog audio codec.
@@ -346,6 +346,10 @@
 +			     0x1 << DAC_TXO_INT);
 +		regmap_write(map, SUN55I_A523_CODEC_DAC_CNT, 0x0);
 +	} else {
++		/* Ensure the ADC digital block is enabled even if the MIC
++		 * DAPM events did not fire (e.g. switch left off). */
++		regmap_update_bits(map, SUN55I_A523_CODEC_ADC_FIFO_CTL,
++				   0x1 << ADC_DIG_EN, 0x1 << ADC_DIG_EN);
 +		regmap_update_bits(map, SUN55I_A523_CODEC_ADC_FIFO_CTL,
 +				   0x1 << ADC_FIFO_FLUSH, 0x1 << ADC_FIFO_FLUSH);
 +		regmap_write(map, SUN55I_A523_CODEC_ADC_FIFO_STA,
@@ -603,6 +607,12 @@
 +	{ "ADC2", NULL, "MIC2N_PIN" },
 +	{ "ADC3", NULL, "MIC3P_PIN" },
 +	{ "ADC3", NULL, "MIC3N_PIN" },
++	/* ADC channels -> MIC widgets, so capture powers the MIC DAPM
++	 * events (PGA/ADC enable, ADC digital block). Without these routes
++	 * the MIC widgets are orphaned and ADC_DIG_EN is never set. */
++	{ "ADC1", NULL, "MIC1" },
++	{ "ADC2", NULL, "MIC2" },
++	{ "ADC3", NULL, "MIC3" },
 +};
 +
 +static const struct snd_soc_component_driver sun55i_a523_codec_component = {
