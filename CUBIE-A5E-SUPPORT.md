@@ -4,8 +4,8 @@ OpenWrt fork for the Radxa Cubie A5E (Allwinner A523/A527, sun55i, 4×Cortex-A53
 
 ## Boot / base platform
 
-- Device tree, clock/reset, pinctrl, PMIC (AXP717 + AXP323), regulators, CPU DVFS (both clusters), PSCI 1.0 + CPU idle states, thermal zones/cooling, watchdog, RTC, hwmon/GPADC, IOMMU, hwspinlock.
-- SPI-NOR boot flash, SD card (incl. UHS-I `vqmmc` switching), eMMC on MMC0 (hardware-validated HS200 at 200 MHz on the 4-bit bus, DDR52 fallback, zero controller error counters), optional MMC2 eMMC footprint (8-bit HS200/HS400 wiring, disabled by default on unpopulated E0 SKUs), PCIe Gen2 (M.2 NVMe), USB3, GMAC1 (with AXI/MTL tuning), M.2/USB3 shared-lane DT variant.
+- Device tree, clock/reset, pinctrl, PMIC (AXP717 + AXP323), regulators, CPU DVFS (both clusters; Cluster 1 hardware-validated across all nine OPPs with the coupled AXP323 phases tracking within 10 mV), PSCI 1.0 + CPU idle states, thermal zones/cooling, watchdog, RTC, hwmon/GPADC, IOMMU, hwspinlock.
+- SPI-NOR boot flash, SD card (incl. UHS-I `vqmmc` switching), eMMC on the MMC0 DT node (4020000.mmc; runtime host index varies; hardware-validated HS200 at 200 MHz on the 4-bit bus, DDR52 fallback, zero controller error counters), optional MMC2 eMMC footprint (8-bit HS200/HS400 wiring, disabled by default on unpopulated E0 SKUs), PCIe Gen2 (M.2 NVMe), USB3, GMAC1 (with AXI/MTL tuning), M.2/USB3 shared-lane DT variant.
 - GPU: Panfrost with A523 OPP table (150–792 MHz).
 - Output image: `openwrt-sunxi-cortexa53-radxa_cubie-a5e-squashfs-sdcard.img.gz`.
 
@@ -35,7 +35,7 @@ OpenWrt fork for the Radxa Cubie A5E (Allwinner A523/A527, sun55i, 4×Cortex-A53
 - **Crypto:** A523 crypto engine CE (`sun55i-ce`) — MD5/SHA-1/SHA-224/SHA-256 + AES ECB/CBC/CTR.
 - **Mailbox:** sun55i msgbox (4 processor regions, 12 channels).
 - **DDR devfreq:** `sunxi-dmcfreq` + standalone `ccu-sun55i-ddr` provider (SMC-based frequency changes); CPU `dsufreq` via `cpufreq-dt`.
-- **eMMC CQE:** mainline CQHCI support is wired in `sunxi-mmc` behind `CONFIG_MMC_CQHCI`, but disabled in the Cubie A5E image. The live eMMC reports `CQHCI version 5.10`; enabling CQE on MMC0 timed out on tag 0 and stalled boot during CQE recovery, so the validated image keeps CQE off while HS200 operates normally.
+- **eMMC CQE:** mainline CQHCI support is wired in `sunxi-mmc` behind `CONFIG_MMC_CQHCI`, but disabled in the Cubie A5E image. The live eMMC reports `CQHCI version 5.10`; enabling CQE on 4020000.mmc timed out on tag 0 and stalled boot during CQE recovery, so the validated image keeps CQE off while HS200 operates normally.
 - **G2D:** vendor 2D blitter/rotator driver (`/dev/g2d`) as out-of-tree package.
 - **NPU:** Allwinner `aw_nna_vip` driver (`vipcore.ko`) as out-of-tree package + NPU OPP table.
 - **Camera:** VIN/CSI/ISP/scaler vendor stack (`sunxi-vin.ko`) with sensor drivers, out-of-tree package.
