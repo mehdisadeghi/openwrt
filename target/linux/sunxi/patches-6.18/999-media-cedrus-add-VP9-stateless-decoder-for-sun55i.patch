@@ -1,6 +1,6 @@
 --- a/drivers/staging/media/sunxi/cedrus/Makefile
 +++ b/drivers/staging/media/sunxi/cedrus/Makefile
-@@ -3,4 +3,4 @@
+@@ -3,4 +3,4 @@ obj-$(CONFIG_VIDEO_SUNXI_CEDRUS) += sunx
  
  sunxi-cedrus-y = cedrus.o cedrus_video.o cedrus_hw.o cedrus_dec.o \
  		 cedrus_mpeg2.o cedrus_h264.o cedrus_h265.o \
@@ -8,7 +8,7 @@
 +		 cedrus_vp8.o cedrus_vp9.o cedrus_jpeg.o
 --- a/drivers/staging/media/sunxi/cedrus/Kconfig
 +++ b/drivers/staging/media/sunxi/cedrus/Kconfig
-@@ -10,6 +10,7 @@
+@@ -10,6 +10,7 @@ config VIDEO_SUNXI_CEDRUS
  	select VIDEOBUF2_DMA_CONTIG
  	select VIDEOBUF2_DMA_SG
  	select V4L2_MEM2MEM_DEV
@@ -37,7 +37,7 @@
  static int cedrus_try_ctrl(struct v4l2_ctrl *ctrl)
  {
  	if (ctrl->id == V4L2_CID_STATELESS_H264_SPS) {
-@@ -77,6 +89,43 @@
+@@ -77,6 +89,43 @@ static int cedrus_try_ctrl(struct v4l2_c
  			ctx->bit_depth = bit_depth;
  			cedrus_reset_cap_format(ctx);
  		}
@@ -81,7 +81,7 @@
  	}
  
  	return 0;
-@@ -237,6 +286,19 @@
+@@ -237,6 +286,19 @@ static const struct cedrus_control cedru
  	},
  	{
  		.cfg = {
@@ -101,7 +101,7 @@
  			.id = V4L2_CID_STATELESS_HEVC_DECODE_PARAMS,
  		},
  		.capabilities	= CEDRUS_CAPABILITY_H265_DEC,
-@@ -649,7 +711,8 @@
+@@ -649,7 +711,8 @@ static const struct cedrus_variant sun50
  			  CEDRUS_CAPABILITY_H264_DEC |
  			  CEDRUS_CAPABILITY_H265_DEC |
  			  CEDRUS_CAPABILITY_H265_10_DEC |
@@ -111,7 +111,7 @@
  	.mod_rate	= 600000000,
  };
  
-@@ -665,6 +728,7 @@
+@@ -665,6 +728,7 @@ static const struct cedrus_variant sun55
  			  CEDRUS_CAPABILITY_H265_DEC |
  			  CEDRUS_CAPABILITY_H265_10_DEC |
  			  CEDRUS_CAPABILITY_VP8_DEC |
@@ -121,7 +121,7 @@
  	.mod_rate	= 792000000,
 --- a/drivers/staging/media/sunxi/cedrus/cedrus.h
 +++ b/drivers/staging/media/sunxi/cedrus/cedrus.h
-@@ -43,6 +43,27 @@
+@@ -43,6 +43,27 @@ extern unsigned long cedrus_clk_hz_overr
  #define CEDRUS_CAPABILITY_H265_10_DEC	BIT(5)
  #define CEDRUS_CAPABILITY_NO_SRAM	BIT(6)
  #define CEDRUS_CAPABILITY_JPEG_DEC	BIT(7)
@@ -149,7 +149,7 @@
  
  enum cedrus_irq_status {
  	CEDRUS_IRQ_NONE,
-@@ -90,6 +111,11 @@
+@@ -90,6 +111,11 @@ struct cedrus_vp8_run {
  	const struct v4l2_ctrl_vp8_frame		*frame_params;
  };
  
@@ -161,7 +161,7 @@
  struct cedrus_run {
  	struct vb2_v4l2_buffer	*src;
  	struct vb2_v4l2_buffer	*dst;
-@@ -99,9 +125,12 @@
+@@ -99,9 +125,12 @@ struct cedrus_run {
  		struct cedrus_mpeg2_run	mpeg2;
  		struct cedrus_h265_run	h265;
  		struct cedrus_vp8_run	vp8;
@@ -174,7 +174,7 @@
  struct cedrus_buffer {
  	struct v4l2_m2m_buffer          m2m_buf;
  
-@@ -118,6 +147,10 @@
+@@ -118,6 +147,10 @@ struct cedrus_buffer {
  			dma_addr_t	mv_col_buf_dma;
  			ssize_t		mv_col_buf_size;
  		} h265;
@@ -185,7 +185,7 @@
  	} codec;
  };
  
-@@ -168,6 +201,7 @@
+@@ -165,6 +198,7 @@ struct cedrus_ctx {
  			u8		*entropy_probs_buf;
  			dma_addr_t	entropy_probs_buf_dma;
  		} vp8;
@@ -193,7 +193,7 @@
  	} codec;
  };
  
-@@ -222,6 +256,7 @@
+@@ -219,6 +253,7 @@ extern struct cedrus_dec_ops cedrus_dec_
  extern struct cedrus_dec_ops cedrus_dec_ops_h264;
  extern struct cedrus_dec_ops cedrus_dec_ops_h265;
  extern struct cedrus_dec_ops cedrus_dec_ops_vp8;
@@ -203,7 +203,7 @@
  /*
 --- a/drivers/staging/media/sunxi/cedrus/cedrus_dec.c
 +++ b/drivers/staging/media/sunxi/cedrus/cedrus_dec.c
-@@ -98,6 +98,13 @@
+@@ -98,6 +98,13 @@ void cedrus_device_run(void *priv)
  			V4L2_CID_STATELESS_VP8_FRAME);
  		break;
  
@@ -219,9 +219,9 @@
  	}
 --- a/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
 +++ b/drivers/staging/media/sunxi/cedrus/cedrus_hw.c
-@@ -126,6 +126,11 @@
- 		reg |= VE_MODE_DEC_MPEG;
- 		break;
+@@ -129,6 +129,11 @@ int cedrus_engine_enable(struct cedrus_c
+ 	case V4L2_PIX_FMT_JPEG:
+ 		return 0;
  
 +	case V4L2_PIX_FMT_VP9_FRAME:
 +		/* VP9 shares the H265 register group and top-level mode. */
@@ -231,7 +231,7 @@
  	default:
  		return -EINVAL;
  	}
-@@ -145,6 +150,21 @@
+@@ -148,6 +153,21 @@ void cedrus_engine_disable(struct cedrus
  	cedrus_write(dev, VE_MODE, VE_MODE_DISABLED);
  }
  
@@ -417,7 +417,7 @@
  #endif
 --- a/drivers/staging/media/sunxi/cedrus/cedrus_video.c
 +++ b/drivers/staging/media/sunxi/cedrus/cedrus_video.c
-@@ -51,6 +51,11 @@
+@@ -51,6 +51,11 @@ static struct cedrus_format cedrus_forma
  		.capabilities	= CEDRUS_CAPABILITY_H265_DEC,
  	},
  	{
@@ -429,7 +429,7 @@
  		.pixelformat	= V4L2_PIX_FMT_VP8_FRAME,
  		.directions	= CEDRUS_DECODE_SRC,
  		.capabilities	= CEDRUS_CAPABILITY_VP8_DEC,
-@@ -133,10 +138,14 @@
+@@ -133,10 +138,14 @@ void cedrus_prepare_format(struct v4l2_p
  	case V4L2_PIX_FMT_H264_SLICE:
  	case V4L2_PIX_FMT_HEVC_SLICE:
  	case V4L2_PIX_FMT_VP8_FRAME:
@@ -444,7 +444,7 @@
  		break;
  
  	case V4L2_PIX_FMT_NV12_32L32:
-@@ -268,6 +277,19 @@
+@@ -268,6 +277,19 @@ static int cedrus_try_fmt_vid_cap_p(stru
  	pix_fmt->height = ctx->src_fmt.height;
  	cedrus_prepare_format(pix_fmt);
  
@@ -464,7 +464,7 @@
  	if (ctx->current_codec->extra_cap_size)
  		pix_fmt->sizeimage +=
  			ctx->current_codec->extra_cap_size(ctx, pix_fmt);
-@@ -371,6 +393,9 @@
+@@ -371,6 +393,9 @@ static int cedrus_s_fmt_vid_out_p(struct
  	case V4L2_PIX_FMT_JPEG:
  		ctx->current_codec = &cedrus_dec_ops_jpeg;
  		break;

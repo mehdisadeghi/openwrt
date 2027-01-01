@@ -36,7 +36,7 @@ Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
  
  #define mmc_readl(host, reg) \
  	readl((host)->reg_base + SDXC_##reg)
-@@ -301,6 +312,7 @@
+@@ -301,6 +312,7 @@ struct sunxi_mmc_host {
  
  	/* timings */
  	bool		use_new_timings;
@@ -44,7 +44,7 @@ Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
  };
  
  static int sunxi_mmc_reset_host(struct sunxi_mmc_host *host)
-@@ -581,6 +593,31 @@
+@@ -581,6 +593,31 @@ static irqreturn_t sunxi_mmc_irq(int irq
  	idma_int  = mmc_readl(host, REG_IDST);
  	msk_int   = mmc_readl(host, REG_MISTA);
  
@@ -76,7 +76,7 @@ Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
  	dev_dbg(mmc_dev(host->mmc), "irq: rq %p mi %08x idi %08x\n",
  		host->mrq, msk_int, idma_int);
  
-@@ -1111,6 +1148,60 @@
+@@ -1111,6 +1148,60 @@ static int sunxi_mmc_card_busy(struct mm
  	return !!(mmc_readl(host, REG_STAS) & SDXC_CARD_DATA_BUSY);
  }
  
@@ -137,7 +137,7 @@ Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
  static const struct mmc_host_ops sunxi_mmc_ops = {
  	.request	 = sunxi_mmc_request,
  	.set_ios	 = sunxi_mmc_set_ios,
-@@ -1451,6 +1542,35 @@
+@@ -1451,6 +1542,35 @@ static int sunxi_mmc_probe(struct platfo
  	if (ret)
  		goto error_free_dma;
  

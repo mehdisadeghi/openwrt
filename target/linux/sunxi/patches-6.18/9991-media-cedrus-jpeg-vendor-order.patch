@@ -84,7 +84,7 @@
  static void cedrus_jpeg_irq_disable(struct cedrus_ctx *ctx)
 --- a/drivers/staging/media/sunxi/cedrus/cedrus.h
 +++ b/drivers/staging/media/sunxi/cedrus/cedrus.h
-@@ -137,6 +137,9 @@ struct cedrus_ctx {
+@@ -163,6 +163,9 @@ struct cedrus_ctx {
  	struct cedrus_dec_ops		*current_codec;
  	unsigned int			bit_depth;
  	unsigned int			jpeg_chroma_fmt;

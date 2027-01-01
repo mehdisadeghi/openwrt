@@ -750,5 +750,5 @@
 +		reg |= VE_MODE_DEC_MPEG;
 +		break;
  
- 	default:
- 		return -EINVAL;
+ 	case V4L2_PIX_FMT_VP9_FRAME:
+ 		/* VP9 shares the H265 register group and top-level mode. */
