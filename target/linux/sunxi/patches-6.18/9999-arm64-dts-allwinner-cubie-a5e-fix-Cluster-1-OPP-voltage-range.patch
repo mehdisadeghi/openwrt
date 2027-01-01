@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Fri, 1 Jan 2027 19:45:00 +0100
+Subject: [PATCH] arm64: dts: allwinner: cubie-a5e: fix Cluster 1 OPP voltage range
+
+The AXP323 DCDC1/DCDC2 pair is coupled with a 10 mV max spread. With
+single-value OPP voltages the regulator core cannot step a phase down
+because the requested max equals the target, so every Cluster 1
+frequency transition fails with -EINVAL. Give each cpu_b OPP a maximum
+tolerance so the core can ramp both phases in small steps.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+@@ -726,6 +726,39 @@
+ &cpu_b_opp_table {
+ 	/delete-node/ opp-1800000000;
+ 	/delete-node/ opp-1992000000;
++
++	/*
++	 * The AXP323 DCDC1/DCDC2 pair is coupled with a 10 mV max spread.
++	 * Provide a max tolerance so the regulator core can ramp both
++	 * phases in small steps instead of failing the voltage transition.
++	 */
++	opp-408000000 {
++		opp-microvolt = <900000 900000 1160000>;
++	};
++	opp-672000000 {
++		opp-microvolt = <900000 900000 1160000>;
++	};
++	opp-840000000 {
++		opp-microvolt = <900000 900000 1160000>;
++	};
++	opp-1008000000 {
++		opp-microvolt = <900000 900000 1160000>;
++	};
++	opp-1200000000 {
++		opp-microvolt = <920000 920000 1160000>;
++	};
++	opp-1344000000 {
++		opp-microvolt = <960000 960000 1160000>;
++	};
++	opp-1488000000 {
++		opp-microvolt = <1000000 1000000 1160000>;
++	};
++	opp-1584000000 {
++		opp-microvolt = <1050000 1050000 1160000>;
++	};
++	opp-1680000000 {
++		opp-microvolt = <1100000 1100000 1160000>;
++	};
+ };
+ 
+ /* PCIE and USB Switch */
