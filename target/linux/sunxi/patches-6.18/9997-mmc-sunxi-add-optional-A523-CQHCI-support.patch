@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Fri, 1 Jan 2027 19:30:00 +0100
+Subject: [PATCH] mmc: sunxi: add optional A523 CQHCI support
+
+Wire the A523 eMMC controller to the mainline CQHCI core behind
+CONFIG_MMC_CQHCI. The Cubie A5E keeps CQHCI disabled while the
+hardware command-queue path is debugged.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+--- a/drivers/mmc/host/sunxi-mmc.c
++++ b/drivers/mmc/host/sunxi-mmc.c
+@@ -37,6 +37,10 @@
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ 
++#ifdef CONFIG_MMC_CQHCI
++#include "cqhci.h"
++#endif
++
+ /* register offset definitions */
+ #define SDXC_REG_GCTRL	(0x00) /* SMC Global Control Register */
+ #define SDXC_REG_CLKCR	(0x04) /* SMC Clock Control Register */
+@@ -73,6 +77,13 @@
+ #define SDXC_REG_DRV_DL		0x140 /* Drive Delay Control Register */
+ #define SDXC_REG_SAMP_DL_REG	0x144 /* SMC sample delay control */
+ #define SDXC_REG_DS_DL_REG	0x148 /* SMC data strobe delay control */
++#define SDXC_REG_CQE_CTRL	0x1a0 /* SMC CQE control register */
++#define SDXC_CQHCI_BASE		0x400 /* SMC CQHCI register window */
++
++#define CQE_CLR_CC_EN		BIT(0)
++#define CQE_CLR_DTC_EN		BIT(1)
++#define SDXC_R1B_RESP		BIT(16)
++#define SDXC_R1B_BUSY_HW_DETECT	BIT(17)
+ 
+ #define mmc_readl(host, reg) \
+ 	readl((host)->reg_base + SDXC_##reg)
+@@ -301,6 +312,7 @@
+ 
+ 	/* timings */
+ 	bool		use_new_timings;
++	u32		ctl_cmdq_md;
+ };
+ 
+ static int sunxi_mmc_reset_host(struct sunxi_mmc_host *host)
+@@ -581,6 +593,31 @@
+ 	idma_int  = mmc_readl(host, REG_IDST);
+ 	msk_int   = mmc_readl(host, REG_MISTA);
+ 
++#ifdef CONFIG_MMC_CQHCI
++	if (host->mmc->cqe_on) {
++		int cmd_error = 0;
++		int data_error = 0;
++
++		if (msk_int & (SDXC_RESP_ERROR | SDXC_RESP_CRC_ERROR))
++			cmd_error = -EILSEQ;
++		else if (msk_int & SDXC_RESP_TIMEOUT)
++			cmd_error = -ETIMEDOUT;
++
++		if (msk_int & (SDXC_DATA_CRC_ERROR | SDXC_START_BIT_ERROR |
++			       SDXC_END_BIT_ERROR))
++			data_error = -EILSEQ;
++		else if (msk_int & (SDXC_DATA_TIMEOUT | SDXC_FIFO_RUN_ERROR |
++				     SDXC_HARD_WARE_LOCKED))
++			data_error = -ETIMEDOUT;
++
++		cqhci_irq(host->mmc, msk_int, cmd_error, data_error);
++		mmc_writel(host, REG_RINTR, msk_int);
++		mmc_writel(host, REG_IDST, idma_int);
++		spin_unlock(&host->lock);
++		return IRQ_HANDLED;
++	}
++#endif
++
+ 	dev_dbg(mmc_dev(host->mmc), "irq: rq %p mi %08x idi %08x\n",
+ 		host->mrq, msk_int, idma_int);
+ 
+@@ -1111,6 +1148,60 @@
+ 	return !!(mmc_readl(host, REG_STAS) & SDXC_CARD_DATA_BUSY);
+ }
+ 
++#ifdef CONFIG_MMC_CQHCI
++static void sunxi_mmc_cqe_enable(struct mmc_host *mmc)
++{
++	struct sunxi_mmc_host *host = mmc_priv(mmc);
++	struct cqhci_host *cq_host = mmc->cqe_private;
++	unsigned long flags;
++	u32 val;
++
++	spin_lock_irqsave(&host->lock, flags);
++
++	val = mmc_readl(host, REG_CQE_CTRL);
++	val |= CQE_CLR_CC_EN | CQE_CLR_DTC_EN;
++	mmc_writel(host, REG_CQE_CTRL, val);
++
++	val = mmc_readl(host, REG_GCTRL);
++	val |= SDXC_INTERRUPT_ENABLE_BIT | SDXC_DMA_ENABLE_BIT;
++	mmc_writel(host, REG_GCTRL, val);
++
++	val = mmc_readl(host, REG_CMDR);
++	val &= ~SDXC_UPCLK_ONLY;
++	val |= SDXC_R1B_RESP | SDXC_R1B_BUSY_HW_DETECT;
++	mmc_writel(host, REG_CMDR, val);
++
++	mmc_writel(host, REG_DMAC,
++		   SDXC_IDMAC_FIX_BURST | SDXC_IDMAC_IDMA_ON);
++	mmc_writel(host, REG_IMASK, SDXC_INTERRUPT_ERROR_BIT);
++
++	cqhci_writel(cq_host, 0x1000, CQHCI_SSC1);
++	val = cqhci_readl(cq_host, CQHCI_CFG);
++	val |= host->ctl_cmdq_md;
++	cqhci_writel(cq_host, val, CQHCI_CFG);
++
++	spin_unlock_irqrestore(&host->lock, flags);
++}
++
++static void sunxi_mmc_cqe_disable(struct mmc_host *mmc, bool recovery)
++{
++	struct cqhci_host *cq_host = mmc->cqe_private;
++	u32 val;
++
++	if (recovery)
++		sunxi_mmc_reset_host(mmc_priv(mmc));
++
++	val = cqhci_readl(cq_host, CQHCI_CFG);
++	val &= ~CQHCI_ENABLE;
++	cqhci_writel(cq_host, val, CQHCI_CFG);
++}
++
++static const struct cqhci_host_ops sunxi_mmc_cqhci_ops = {
++	.enable = sunxi_mmc_cqe_enable,
++	.disable = sunxi_mmc_cqe_disable,
++};
++#endif
++
+ static const struct mmc_host_ops sunxi_mmc_ops = {
+ 	.request	 = sunxi_mmc_request,
+ 	.set_ios	 = sunxi_mmc_set_ios,
+@@ -1451,6 +1542,35 @@
+ 	if (ret)
+ 		goto error_free_dma;
+ 
++#ifdef CONFIG_MMC_CQHCI
++	if (of_property_read_bool(pdev->dev.of_node, "cqe-on")) {
++		struct cqhci_host *cq_host;
++		u32 cmdq_md = 2;
++		u32 ver;
++
++		if (of_property_read_u32(pdev->dev.of_node, "ctl-cmdq-md",
++					 &cmdq_md))
++			cmdq_md = 2;
++		host->ctl_cmdq_md = (cmdq_md & 0x3) << 4;
++
++		cq_host = devm_kzalloc(&pdev->dev, sizeof(*cq_host), GFP_KERNEL);
++		if (!cq_host) {
++			ret = -ENOMEM;
++			goto error_free_dma;
++		}
++
++		cq_host->mmio = host->reg_base + SDXC_CQHCI_BASE;
++		cq_host->ops = &sunxi_mmc_cqhci_ops;
++		ver = cqhci_readl(cq_host, CQHCI_VER);
++		if (ver) {
++			mmc->caps2 |= MMC_CAP2_CQE | MMC_CAP2_CQE_DCMD;
++			ret = cqhci_init(cq_host, mmc, false);
++			if (ret)
++				goto error_free_dma;
++		}
++	}
++#endif
++
+ 	/*
+ 	 * If we don't support delay chains in the SoC, we can't use any
+ 	 * of the higher speed modes. Mask them out in case the device
