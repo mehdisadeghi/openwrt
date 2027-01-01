@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mehdi Sadeghi <mehdi@mehdix.org>
+Date: Fri, 1 Jan 2027 19:30:00 +0100
+Subject: [PATCH] arm64: dts: allwinner: cubie-a5e: enable eMMC HS200
+
+The live Cubie A5E eMMC is on MMC0 and reliably runs HS200 at 200 MHz
+on the 4-bit bus. Keep the bus width at four bits so the core does not
+attempt the unsupported 8-bit switch, and retain DDR52 and HS200.
+
+Signed-off-by: Mehdi Sadeghi <mehdi@mehdix.org>
+---
+--- a/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
++++ b/arch/arm64/boot/dts/allwinner/sun55i-a527-cubie-a5e.dts
+@@ -339,9 +339,12 @@
+ 	vqmmc-supply = <&reg_cldo1>;
+ 	cd-gpios = <&pio 5 6 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; /* PF6 */
+ 	bus-width = <4>;
++	max-frequency = <200000000>;
+ 	sd-uhs-sdr50;
+ 	sd-uhs-ddr50;
+ 	sd-uhs-sdr104;
++	mmc-ddr-1_8v;
++	mmc-hs200-1_8v;
+ 	status = "okay";
+ };
+ 
